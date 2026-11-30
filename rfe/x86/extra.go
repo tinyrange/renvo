@@ -248,6 +248,14 @@ func (d *decoder) extra(i *Instruction, op byte, operand16 bool) {
 		case 0xc8, 0xc9, 0xca, 0xcb, 0xcc, 0xcd, 0xce, 0xcf:
 			i.Dst = d.reg(d.second-0xc8+(d.rex&1)*8, w)
 			i.Op = "bswap"
+		case 0xc3:
+			// MOVNTI has the ordinary store result on a coherent memory
+			// bus. Its non-temporal cache hint changes no registers or flags.
+			rm, r, _ := d.modrm(w)
+			if !d.lock && rm.Kind == memOperand && (w == 4 || w == 8) {
+				i.Op = "mov"
+				i.Dst, i.Src = rm, r
+			}
 		case 0xb0, 0xb1, 0xc0, 0xc1:
 			if d.second&1 == 0 {
 				i.Width = 1

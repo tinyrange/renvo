@@ -73,11 +73,11 @@ func TestPolicyCoversEveryTierOne(t *testing.T) {
 	}
 }
 
-func TestPlatformWorkflowsPartitionTierOne(t *testing.T) {
+func TestPlatformWorkflowsPartitionScheduledTargets(t *testing.T) {
 	p := Load()
 	seen := map[string]bool{}
 	for _, platform := range []string{"linux", "windows", "darwin", "virtual"} {
-		targets, err := p.PlatformTargets(platform)
+		targets, err := p.CITargets(platform)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -88,10 +88,22 @@ func TestPlatformWorkflowsPartitionTierOne(t *testing.T) {
 			seen[target.Name] = true
 		}
 	}
-	if len(seen) != len(p.Targets) {
-		t.Fatal("platform workflows do not cover every Tier 1")
+	all, err := p.CITargets("")
+	if err != nil || len(all) != len(seen) {
+		t.Fatalf("combined CI matrix has %d targets, platform workflows have %d: %v", len(all), len(seen), err)
 	}
-	if _, err := p.PlatformTargets("typo"); err == nil {
+	for _, target := range all {
+		if !seen[target.Name] {
+			t.Errorf("no platform workflow for %s", target.Name)
+		}
+	}
+	for _, target := range p.Targets {
+		want := target.Name != "linux/amd64"
+		if seen[target.Name] != want {
+			t.Errorf("CI coverage for %s = %t, want %t", target.Name, seen[target.Name], want)
+		}
+	}
+	if _, err := p.CITargets("typo"); err == nil {
 		t.Fatal("invalid platform accepted")
 	}
 }

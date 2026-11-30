@@ -14,6 +14,7 @@
   "targets": [
     {
       "name": "linux/amd64",
+      "manual_only": true,
       "runner": "ubuntu-latest",
       "execution": "native",
       "workload": "selfhost"

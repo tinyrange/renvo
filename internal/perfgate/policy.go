@@ -21,6 +21,7 @@ type Target struct {
 	Execution  string `json:"execution"`
 	Workload   string `json:"workload"`
 	ArenaBytes uint64 `json:"arena_bytes,omitempty"`
+	ManualOnly bool   `json:"manual_only,omitempty"`
 }
 type Policy struct {
 	Version                  int      `json:"version"`
@@ -95,14 +96,18 @@ func (p Policy) Target(name string) (Target, error) {
 	return Target{}, fmt.Errorf("%q is not a Tier 1 performance target", name)
 }
 
-func (p Policy) PlatformTargets(platform string) ([]Target, error) {
-	if !slices.Contains([]string{"linux", "windows", "darwin", "virtual"}, platform) {
+// CITargets returns the scheduled targets. An empty platform selects all workflows.
+func (p Policy) CITargets(platform string) ([]Target, error) {
+	if platform != "" && !slices.Contains([]string{"linux", "windows", "darwin", "virtual"}, platform) {
 		return nil, fmt.Errorf("unknown performance platform %q", platform)
 	}
 	var targets []Target
 	for _, target := range p.Targets {
+		if target.ManualOnly {
+			continue
+		}
 		os, _, _ := strings.Cut(target.Name, "/")
-		if os == platform || platform == "virtual" && (os == "wasi" || os == "vm") {
+		if platform == "" || os == platform || platform == "virtual" && (os == "wasi" || os == "vm") {
 			targets = append(targets, target)
 		}
 	}

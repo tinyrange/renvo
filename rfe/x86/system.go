@@ -173,6 +173,14 @@ func (s *System) Fault(address uint64, write, execute, present bool) error {
 	s.CR[2] = address
 	return &Exception{Vector: 14, Code: code, Address: address, HasCode: true}
 }
+
+// InstructionAddress resolves a fetch through the CPU's current translation
+// cache and privilege checks. Firmware dispatchers use it to recognize call
+// gates even when a boot application remaps them through a virtual alias.
+func (s *System) InstructionAddress(pc uint64) (uint64, error) {
+	return s.translate(pc, false, true)
+}
+
 func (s *System) translate(address uint64, write, execute bool) (uint64, error) {
 	if s.CR[0]&(1<<31) == 0 {
 		return address, nil
@@ -403,7 +411,7 @@ func (s *System) segment(index uint8, sel uint16) error {
 		return gp()
 	}
 	if sel&^3 == 0 {
-		if s.MultiMode && (index == 1 || index == 2) {
+		if s.MultiMode && (index == 1 || index == 2 && (s.CodeBits() != 64 || s.CPL == 3 || uint8(sel&3) != s.CPL)) {
 			return gp()
 		}
 		s.Segments[index] = Segment{Selector: sel}

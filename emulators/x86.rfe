@@ -2090,6 +2090,31 @@ func step(t *testing.T, c *CPU) {
 		t.Fatal(err)
 	}
 }
+func TestNonTemporalIntegerStore(t *testing.T) {
+	for _, tc := range []struct {
+		code []byte
+		want uint64
+	}{
+		{[]byte{0x0f, 0xc3, 0x08}, 0x89abcdef},
+		{[]byte{0x48, 0x0f, 0xc3, 0x08}, 0x0123456789abcdef},
+	} {
+		c := testCPU(t, tc.code)
+		c.R[RAX], c.R[RCX] = 0x1100, 0x0123456789abcdef
+		step(t, c)
+		v, err := c.Memory.Read(0x1100, 8, false)
+		if err != nil || v != tc.want || c.Flags != 2 {
+			t.Fatalf("MOVNTI: %#x flags %#x error %v", v, c.Flags, err)
+		}
+	}
+	for _, code := range [][]byte{{0x0f, 0xc3, 0xc1}, {0xf0, 0x0f, 0xc3, 0x08}} {
+		c := testCPU(t, code)
+		c.R[RAX] = 0x1100
+		if err := c.Step(); err == nil {
+			t.Fatalf("accepted invalid MOVNTI encoding %x", code)
+		}
+	}
+}
+
 func TestRegisterWidthsAndPrefixes(t *testing.T) {
 	c := testCPU(t, []byte{0xb4, 0x12, 0x40, 0xb4, 0x34, 0x66, 0xb8, 0x78, 0x56, 0xb8, 0x44, 0x33, 0x22, 0x11})
 	c.R[RAX] = ^uint64(0)
@@ -3347,6 +3372,14 @@ func (d *decoder) extra(i *Instruction, op byte, operand16 bool) {
 		case 0xc8, 0xc9, 0xca, 0xcb, 0xcc, 0xcd, 0xce, 0xcf:
 			i.Dst = d.reg(d.second-0xc8+(d.rex&1)*8, w)
 			i.Op = "bswap"
+		case 0xc3:
+			// MOVNTI has the ordinary store result on a coherent memory
+			// bus. Its non-temporal cache hint changes no registers or flags.
+			rm, r, _ := d.modrm(w)
+			if !d.lock && rm.Kind == memOperand && (w == 4 || w == 8) {
+				i.Op = "mov"
+				i.Dst, i.Src = rm, r
+			}
 		case 0xb0, 0xb1, 0xc0, 0xc1:
 			if d.second&1 == 0 {
 				i.Width = 1
@@ -7942,6 +7975,14 @@ func (s *System) Fault(address uint64, write, execute, present bool) error {
 	s.CR[2] = address
 	return &Exception{Vector: 14, Code: code, Address: address, HasCode: true}
 }
+
+// InstructionAddress resolves a fetch through the CPU's current translation
+// cache and privilege checks. Firmware dispatchers use it to recognize call
+// gates even when a boot application remaps them through a virtual alias.
+func (s *System) InstructionAddress(pc uint64) (uint64, error) {
+	return s.translate(pc, false, true)
+}
+
 func (s *System) translate(address uint64, write, execute bool) (uint64, error) {
 	if s.CR[0]&(1<<31) == 0 {
 		return address, nil
@@ -8172,7 +8213,7 @@ func (s *System) segment(index uint8, sel uint16) error {
 		return gp()
 	}
 	if sel&^3 == 0 {
-		if s.MultiMode && (index == 1 || index == 2) {
+		if s.MultiMode && (index == 1 || index == 2 && (s.CodeBits() != 64 || s.CPL == 3 || uint8(sel&3) != s.CPL)) {
 			return gp()
 		}
 		s.Segments[index] = Segment{Selector: sel}
@@ -8547,6 +8588,31 @@ func (s *System) NativeRead(a uint64, n int, execute bool) (uint64, error) {
 package x86
 
 import "testing"
+
+func TestNullStackSelector(t *testing.T) {
+	c := &CPU{}
+	s := NewPCSystem(c, nil, nil)
+	s.CR[0] = 1
+	s.EFER = 1 << 10
+	s.Segments[1].Flags = 1 << 13
+	for _, tc := range []struct {
+		cpl      uint8
+		selector uint16
+		ok       bool
+	}{
+		{0, 0, true}, {0, 1, false}, {2, 2, true}, {3, 3, false},
+	} {
+		s.CPL = tc.cpl
+		if err := s.segment(2, tc.selector); (err == nil) != tc.ok {
+			t.Errorf("64-bit null SS at CPL %d selector %d: %v", tc.cpl, tc.selector, err)
+		}
+	}
+	s.CPL = 0
+	s.Segments[1].Flags = 1 << 14
+	if err := s.segment(2, 0); err == nil {
+		t.Fatal("compatibility mode accepted a null SS")
+	}
+}
 
 func TestSystemSegmentsDoNotAdmitUserPersonality(t *testing.T) {
 	c := testCPU(t, []byte{0x65, 0x48, 0x8b, 0x03})

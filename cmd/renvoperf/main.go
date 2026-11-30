@@ -38,14 +38,10 @@ func main() {
 		return
 	}
 	if *matrix {
-		targets := p.Targets
-		if *platform != "" {
-			var err error
-			targets, err = p.PlatformTargets(*platform)
-			if err != nil {
-				fmt.Fprintln(os.Stderr, err)
-				os.Exit(1)
-			}
+		targets, err := p.CITargets(*platform)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
 		}
 		_ = json.NewEncoder(os.Stdout).Encode(struct {
 			Include []perfgate.Target `json:"include"`

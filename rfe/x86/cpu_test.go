@@ -25,6 +25,31 @@ func step(t *testing.T, c *CPU) {
 		t.Fatal(err)
 	}
 }
+func TestNonTemporalIntegerStore(t *testing.T) {
+	for _, tc := range []struct {
+		code []byte
+		want uint64
+	}{
+		{[]byte{0x0f, 0xc3, 0x08}, 0x89abcdef},
+		{[]byte{0x48, 0x0f, 0xc3, 0x08}, 0x0123456789abcdef},
+	} {
+		c := testCPU(t, tc.code)
+		c.R[RAX], c.R[RCX] = 0x1100, 0x0123456789abcdef
+		step(t, c)
+		v, err := c.Memory.Read(0x1100, 8, false)
+		if err != nil || v != tc.want || c.Flags != 2 {
+			t.Fatalf("MOVNTI: %#x flags %#x error %v", v, c.Flags, err)
+		}
+	}
+	for _, code := range [][]byte{{0x0f, 0xc3, 0xc1}, {0xf0, 0x0f, 0xc3, 0x08}} {
+		c := testCPU(t, code)
+		c.R[RAX] = 0x1100
+		if err := c.Step(); err == nil {
+			t.Fatalf("accepted invalid MOVNTI encoding %x", code)
+		}
+	}
+}
+
 func TestRegisterWidthsAndPrefixes(t *testing.T) {
 	c := testCPU(t, []byte{0xb4, 0x12, 0x40, 0xb4, 0x34, 0x66, 0xb8, 0x78, 0x56, 0xb8, 0x44, 0x33, 0x22, 0x11})
 	c.R[RAX] = ^uint64(0)

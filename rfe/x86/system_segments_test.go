@@ -4,6 +4,31 @@ package x86
 
 import "testing"
 
+func TestNullStackSelector(t *testing.T) {
+	c := &CPU{}
+	s := NewPCSystem(c, nil, nil)
+	s.CR[0] = 1
+	s.EFER = 1 << 10
+	s.Segments[1].Flags = 1 << 13
+	for _, tc := range []struct {
+		cpl      uint8
+		selector uint16
+		ok       bool
+	}{
+		{0, 0, true}, {0, 1, false}, {2, 2, true}, {3, 3, false},
+	} {
+		s.CPL = tc.cpl
+		if err := s.segment(2, tc.selector); (err == nil) != tc.ok {
+			t.Errorf("64-bit null SS at CPL %d selector %d: %v", tc.cpl, tc.selector, err)
+		}
+	}
+	s.CPL = 0
+	s.Segments[1].Flags = 1 << 14
+	if err := s.segment(2, 0); err == nil {
+		t.Fatal("compatibility mode accepted a null SS")
+	}
+}
+
 func TestSystemSegmentsDoNotAdmitUserPersonality(t *testing.T) {
 	c := testCPU(t, []byte{0x65, 0x48, 0x8b, 0x03})
 	ins, err := Architecture().Fetch(c.Memory, c.PC)
