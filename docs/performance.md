@@ -105,8 +105,9 @@ compilation, and failed smoke tests fail the gate rather than skipping it.
 
 ## Coverage and commands
 
-PRs, merge-queue commits, and main each run all nine Tier 1 targets in separate
-Linux, Windows, macOS, and virtual-target workflow runs. The workflows share
+PRs, merge-queue commits, and main run eight Tier 1 performance targets across
+the Linux, Windows, macOS, and virtual-target workflows. Linux/amd64 is manual.
+On a Linux/amd64 host, run `./tools/check performance` to measure it. The workflows share
 `performance-run.yml` and select their targets from the policy. Linux ARM uses QEMU user emulation; AArch64 runs
 natively. WASI uses pinned Wasmtime. VM uses the candidate's Go-built VM engine
 for both source revisions, with deterministic instruction counts as an

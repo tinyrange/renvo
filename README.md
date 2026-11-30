@@ -112,8 +112,8 @@ case by case; passing a relative comparison never overrides an absolute ceiling.
 
 `./tools/check performance` and `./tools/check ci-performance` enforce the same
 policy, defaulting to the native target. Set `RENVO_PERF_TARGET` to select another
-target. Separate Linux, Windows, macOS, and virtual-target workflows check all nine
-targets on PRs, merge-queue commits, and `main`. Missing runners or measurements fail the gate.
+target. Linux/amd64 performance is measured manually. The four CI workflows check
+the other eight targets on PRs, merge-queue commits, and `main`. Missing runners or measurements fail the gate.
 See [performance measurements and local commands](docs/performance.md) for
 platform memory definitions, runner coverage, and reproducibility details.
 
