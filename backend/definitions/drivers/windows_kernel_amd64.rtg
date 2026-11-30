@@ -327,6 +327,8 @@ go backend {
 		ntPut16(header, 0x96, characteristics)
 		opt := 0x98
 		ntPut16(header, opt, 0x20b)
+		// PE32+ linker compatibility level used by the Windows 7 WDK.
+		header[opt+2] = 9
 		ntPut32(header, opt+4, textRaw)
 		ntPut32(header, opt+8, dataRaw+pdataRaw)
 		ntPut32(header, opt+16, 0x1000+entry)
