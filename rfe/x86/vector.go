@@ -52,6 +52,31 @@ func (d *decoder) vectorDecode(i *Instruction, op byte, operand16 bool) {
 		return
 	}
 	second := d.second
+	if operand16 && d.repeat == 0 && second == 0x66 {
+		rm, r, _ := d.modrm(8)
+		i.Op, i.CC, i.Width, i.Src, i.Dst = "vector", second, 16, rm, r
+		return
+	}
+	if operand16 && d.repeat == 0 && (second == 0x2e || second == 0x2f) {
+		rm, r, _ := d.modrm(8)
+		i.Op, i.CC, i.Src, i.Dst = "scalar64", second, rm, r
+		return
+	}
+	if d.repeat == 0xf2 {
+		switch second {
+		case 0x2a, 0x2c, 0x58, 0x59, 0x5c:
+			rm, r, _ := d.modrm(8)
+			i.Op, i.CC, i.Src, i.Dst = "scalar64", second, rm, r
+			if second == 0x2a || second == 0x2c {
+				i.Width = 4
+				if d.rex&8 != 0 {
+					i.Width = 8
+				}
+			}
+			return
+		}
+	}
+
 	if (second == 0x12 || second == 0x13 || second == 0x16 || second == 0x17) && d.repeat == 0 {
 		rm, r, _ := d.modrm(8)
 		if (second&1 != 0 || operand16) && rm.Kind != memOperand {
@@ -113,7 +138,81 @@ func (d *decoder) vectorDecode(i *Instruction, op byte, operand16 bool) {
 		}
 	}
 }
+
+// FXSAVE orders the 80-bit registers by logical stack position but stores the
+// abridged tag word in physical register order, independent of TOP.
+func (c *CPU) saveFX(data *[512]byte, wide bool) {
+	binary.LittleEndian.PutUint16(data[:], c.FPControl)
+	binary.LittleEndian.PutUint16(data[2:], c.FPStatus)
+	data[4] = c.FPTag
+	binary.LittleEndian.PutUint16(data[6:], c.FPOpcode&0x7ff)
+	if wide {
+		binary.LittleEndian.PutUint64(data[8:], c.FPIP)
+		binary.LittleEndian.PutUint64(data[16:], c.FPDP)
+	} else {
+		binary.LittleEndian.PutUint32(data[8:], uint32(c.FPIP))
+		binary.LittleEndian.PutUint16(data[12:], c.FPCS)
+		binary.LittleEndian.PutUint32(data[16:], uint32(c.FPDP))
+		binary.LittleEndian.PutUint16(data[20:], c.FPDS)
+	}
+	binary.LittleEndian.PutUint32(data[24:], c.MXCSR)
+	binary.LittleEndian.PutUint32(data[28:], 0xffff)
+	for j := range c.FP {
+		reg := c.FP[(c.fpTop()+j)&7]
+		slot := data[32+j*16:]
+		binary.LittleEndian.PutUint64(slot, reg.Significand)
+		binary.LittleEndian.PutUint16(slot[8:], reg.SignExponent)
+	}
+	for j := 0; j < c.fxXMMCount(); j++ {
+		copy(data[160+j*16:], c.XMM[j][:])
+	}
+}
+func (c *CPU) fxXMMCount() int {
+	if c.System != nil && c.System.CodeBits() != 64 {
+		return 8
+	}
+	return 16
+}
+func (c *CPU) restoreFX(data *[512]byte, wide bool) error {
+	mxcsr := binary.LittleEndian.Uint32(data[24:])
+	if mxcsr&^0xffff != 0 {
+		return gp()
+	}
+	c.FPControl = binary.LittleEndian.Uint16(data[:])
+	c.FPStatus = binary.LittleEndian.Uint16(data[2:])
+	c.FPTag = data[4]
+	c.FPOpcode = binary.LittleEndian.Uint16(data[6:]) & 0x7ff
+	if wide {
+		c.FPIP = binary.LittleEndian.Uint64(data[8:])
+		c.FPDP = binary.LittleEndian.Uint64(data[16:])
+		c.FPCS, c.FPDS = 0, 0
+	} else {
+		c.FPIP = uint64(binary.LittleEndian.Uint32(data[8:]))
+		c.FPCS = binary.LittleEndian.Uint16(data[12:])
+		c.FPDP = uint64(binary.LittleEndian.Uint32(data[16:]))
+		c.FPDS = binary.LittleEndian.Uint16(data[20:])
+	}
+	c.MXCSR = mxcsr
+	for j := range c.FP {
+		slot := data[32+j*16:]
+		c.FP[(c.fpTop()+j)&7] = Extended{Significand: binary.LittleEndian.Uint64(slot), SignExponent: binary.LittleEndian.Uint16(slot[8:])}
+	}
+	for j := 0; j < c.fxXMMCount(); j++ {
+		copy(c.XMM[j][:], data[160+j*16:])
+	}
+	return nil
+}
 func (c *CPU) vectorExecute(i Instruction) (bool, error) {
+	if c.System != nil && c.System.CR[0]&8 != 0 {
+		switch i.Op {
+		case "vector", "shufpd", "movhalf":
+			return true, &Exception{Vector: 7}
+		case "fx":
+			if i.CC <= 3 {
+				return true, &Exception{Vector: 7}
+			}
+		}
+	}
 	if i.Op == "x87" || i.Op == "fninit" || i.Op == "fnstswax" || i.Op == "fnstsw" || i.Op == "fnstcw" || i.Op == "fldcw" {
 		if c.System != nil && c.System.CR[0]&12 != 0 {
 			return true, &Exception{Vector: 7}
@@ -130,6 +229,8 @@ func (c *CPU) vectorExecute(i Instruction) (bool, error) {
 	var e error
 	next := i.Next
 	switch i.Op {
+	case "scalar64":
+		e = c.executeScalar64(i)
 	case "fwait":
 		// Execution is synchronous, so only pending exceptions need checking.
 		// Unlike other x87 operations, WAIT requires both CR0.MP and TS for #NM.
@@ -165,15 +266,9 @@ func (c *CPU) vectorExecute(i Instruction) (bool, error) {
 				return true, gp()
 			}
 			var data [512]byte
-			binary.LittleEndian.PutUint16(data[:], c.FPControl)
-			binary.LittleEndian.PutUint16(data[2:], c.FPStatus)
-			data[4] = c.FPTag
-			binary.LittleEndian.PutUint32(data[24:], c.MXCSR)
-			binary.LittleEndian.PutUint32(data[28:], 0xffff)
-			for j := range c.XMM {
-				copy(data[160+j*16:], c.XMM[j][:])
-			}
-			for j := 0; j < 512; j += 8 {
+			c.saveFX(&data, i.Width == 8)
+			// Bytes 464..511 belong to software and survive a hardware save.
+			for j := 0; j < 160+16*c.fxXMMCount(); j += 8 {
 				e = c.Memory.Write(address+uint64(j), 8, binary.LittleEndian.Uint64(data[j:]))
 				if e != nil {
 					break
@@ -184,7 +279,7 @@ func (c *CPU) vectorExecute(i Instruction) (bool, error) {
 				return true, gp()
 			}
 			var data [512]byte
-			for j := 0; j < 512; j += 8 {
+			for j := 0; j < 160+16*c.fxXMMCount(); j += 8 {
 				var v uint64
 				v, e = c.Memory.Read(address+uint64(j), 8, false)
 				if e != nil {
@@ -193,13 +288,7 @@ func (c *CPU) vectorExecute(i Instruction) (bool, error) {
 				binary.LittleEndian.PutUint64(data[j:], v)
 			}
 			if e == nil {
-				c.FPControl = binary.LittleEndian.Uint16(data[:])
-				c.FPStatus = binary.LittleEndian.Uint16(data[2:])
-				c.FPTag = data[4]
-				c.MXCSR = binary.LittleEndian.Uint32(data[24:])
-				for j := range c.XMM {
-					copy(c.XMM[j][:], data[160+j*16:])
-				}
+				e = c.restoreFX(&data, i.Width == 8)
 			}
 		case 2:
 			v, err := c.Memory.Read(address, 4, false)
@@ -375,6 +464,16 @@ func (c *CPU) vectorExecute(i Instruction) (bool, error) {
 		case 0x57, 0xef:
 			for j := range v {
 				v[j] = a[j] ^ b[j]
+			}
+		case 0x66: // PCMPGTD compares four signed 32-bit lanes independently.
+			for j := 0; j < len(v); j += 4 {
+				left := int32(binary.LittleEndian.Uint32(a[j:]))
+				right := int32(binary.LittleEndian.Uint32(b[j:]))
+				var mask uint32
+				if left > right {
+					mask = ^uint32(0)
+				}
+				binary.LittleEndian.PutUint32(v[j:], mask)
 			}
 		case 0x74, 0x75, 0x76:
 			width := 1 << uint(i.CC-0x74)

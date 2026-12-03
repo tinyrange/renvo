@@ -82,6 +82,39 @@ func (m *pcFetchRAM) Write(a uint64, n int, v uint64) error {
 	return nil
 }
 
+func TestPCHighCanonicalNativeDataAndCodeInvalidation(t *testing.T) {
+	const va = uint64(0xffff800000001000)
+	const key = va & ((1 << 48) - 1)
+	m := &pcFetchRAM{data: make([]byte, 1<<16)}
+	cpu := &CPU{Flags: 2}
+	s := NewPCSystem(cpu, m, nil)
+	s.CR[0], s.CR[3], s.CR[4], s.EFER = 0x80000011, 0x1000, 1<<5, 1<<10
+	s.Segments[1].Flags |= 1 << 13
+	m.Write(0x1800, 8, 0x2067)
+	m.Write(0x2000, 8, 0x3067)
+	m.Write(0x3000, 8, 0x4067)
+	m.Write(0x4008, 8, 0x5067)
+	j, err := NewPCJIT(cpu, m.data, func(a uint64, n int) (uint64, bool) { return a, a < uint64(len(m.data)) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	j.NativeRefill(key)
+	context := j.NativeContext()
+	page, ok := context.Memory.Lookup(key >> 12)
+	if !ok || page.Data == nil || &page.Data[0] != &m.data[0x5000] {
+		t.Fatal("high-bank native refill")
+	}
+	proof := j.ProveCode([]engine.CodeRange{{Start: va, End: va + 1}}, j.CodeMutation())
+	if proof == nil || !proof.Valid() {
+		t.Fatal("kernel code proof")
+	}
+	j.InvalidateNativeRange(va, 4096)
+	if _, ok = context.Memory.Lookup(key >> 12); ok || proof.Valid() {
+		t.Fatal("INVLPG retained native data or code")
+	}
+}
+
 func TestPCJITCodeFetchUsesOneExecuteCheckedResolution(t *testing.T) {
 	memory := &pcFetchRAM{data: make([]byte, 1<<20)}
 	cpu := &CPU{Flags: 2}

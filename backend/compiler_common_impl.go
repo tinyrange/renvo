@@ -28222,6 +28222,9 @@ func renvoEmitRegisterDispatcher(pcSlot int, stateWords int, arm64 bool) ([]byte
 			renvoAsmJmpLabel(a, cachedPublish)
 		}
 		renvoAsmMarkLabel(a, cachedNext)
+		// Trained successors can cycle here without visiting selectTarget.
+		// Publish the completed prefix before returning to an IRQ or stop.
+		renvoRFEPollStop(a, temporary, context, cachedPublish)
 		renvoRFERegLoad(a, target, descriptor, 48, 8)
 		renvoRFEJumpZero(a, target, cachedMiss)
 		renvoRFERegImmediate(a, 4, target, 1)
@@ -32180,7 +32183,14 @@ func renvoRFELookupPage(a *renvoAsm, number int, descriptor int, scratch int, fr
 	renvoRFERegMove(a, descriptor, number)
 	renvoRFERegShift(a, descriptor, 9, 12)
 	renvoRFERegBinary(a, 7, descriptor, number) // XOR page tag with its high bits
-	renvoRFERegLoad(a, scratch, scratch, 8, 8)  // mask
+	// Keep the probe sequence identical to rfeabi.memoryHash.
+	if !renvoRFEDirectImmediate(a, 12, descriptor, 0x1e35a7bd) {
+		renvoRFERegImm(a, scratch, 0x1e35a7bd)
+		renvoRFERegBinary(a, 12, descriptor, scratch)
+		renvoRFERegLoad(a, scratch, frame, -16, 8)
+		renvoRFERegLoad(a, scratch, scratch, RenvoRFEOwnedMemory, 8)
+	}
+	renvoRFERegLoad(a, scratch, scratch, 8, 8) // mask
 	renvoRFERegBinary(a, 5, descriptor, scratch)
 	renvoRFERegShift(a, descriptor, 8, 5)
 	renvoRFERegLoad(a, scratch, frame, -16, 8)

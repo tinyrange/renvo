@@ -14,12 +14,12 @@ func (m *RAM) InvalidateRange(address, size uint64) {
 		return
 	}
 	for _, c := range m.allContexts() {
-		m.invalidateView(c, address, size)
+		m.invalidateView(c, address, address, size)
 	}
 }
 
 // InvalidateTaggedRange revokes only this owner-issued root/privilege view.
-func (m *RAM) InvalidateTaggedRange(key *engine.CodeIdentity, address, size uint64) {
+func (m *RAM) InvalidateTaggedRange(key *engine.CodeIdentity, address, dataKey, size uint64) {
 	c := m.tagged[key]
 	if c == nil || size == 0 {
 		return
@@ -27,7 +27,7 @@ func (m *RAM) InvalidateTaggedRange(key *engine.CodeIdentity, address, size uint
 	if !m.beginMappingInvalidation() {
 		return
 	}
-	m.invalidateView(c, address, size)
+	m.invalidateView(c, address, dataKey, size)
 }
 func (m *RAM) beginMappingInvalidation() bool {
 	if m.clock == ^uint64(0) {
@@ -44,9 +44,9 @@ func (m *RAM) beginMappingInvalidation() bool {
 	}
 	return true
 }
-func (m *RAM) invalidateView(c *emu.MemoryContext, address, size uint64) {
+func (m *RAM) invalidateView(c *emu.MemoryContext, codeAddress, address, size uint64) {
 	if m.proofs != nil {
-		m.proofs.revoke(c, address, size)
+		m.proofs.revoke(c, codeAddress, size)
 	} else {
 		c.ClearLinks()
 	}

@@ -20,6 +20,7 @@ func NewPCSystem(c *CPU, physical Memory, ports PortBus) *System {
 	}
 	s.Segments[1].Flags = 0x9b
 	c.FPControl = 0x37f
+	c.MXCSR = 0x1f80
 	return s
 }
 func (s *System) CodeBits() int {
@@ -115,7 +116,8 @@ func (s *System) executeLegacyDecoded(i Instruction, err error) error {
 func (c *CPU) stackMask() uint64 {
 	s := c.System
 	if s != nil && s.legacy() {
-		if s.CR[0]&1 == 0 || c.Flags&(1<<17) != 0 || s.Segments[2].Flags&(1<<14) == 0 {
+		// A transition to real mode retains the cached SS.B attribute.
+		if c.Flags&(1<<17) != 0 || s.Segments[2].Flags&(1<<14) == 0 {
 			return 65535
 		}
 		return 0xffffffff
@@ -283,69 +285,7 @@ func (c *CPU) executeLegacy(i Instruction) (bool, error) {
 		if err == nil && (signed(v, w) < signed(lo, w) || signed(v, w) > signed(hi, w)) {
 			return true, &Exception{Vector: 5}
 		}
-	case "ins", "outs":
-		aw := i.AddressWidth
-		m := mask(aw)
-		if i.Repeat != 0 && c.R[RCX]&m == 0 {
-			break
-		}
-		port := uint16(c.R[RDX])
-		if err = s.allowIO(port, int(w)); err != nil {
-			break
-		}
-		if s.Ports == nil {
-			return true, fmt.Errorf("no port bus")
-		}
-		reg := RSI
-		if i.Op == "ins" {
-			reg = RDI
-		}
-		seg := i.Segment
-		if seg == 0 {
-			seg = 0x3e
-		}
-		if i.Op == "ins" {
-			seg = 0x26
-		}
-		a, addressErr := s.segmentAddress(segmentIndex(seg), c.R[reg]&m, int(w), i.Op == "ins", false)
-		if addressErr != nil {
-			return true, addressErr
-		}
-		var v uint64
-		if i.Op == "outs" {
-			v, err = c.Memory.Read(a, int(w), false)
-			if err == nil {
-				err = s.portWrite(port, int(w), uint32(v))
-			}
-		} else {
-			for j := uint8(0); j < w; j++ {
-				if _, err = s.translate(a+uint64(j), true, false); err != nil {
-					break
-				}
-			}
-			if err == nil {
-				var value uint32
-				value, err = s.portRead(port, int(w))
-				v = uint64(value)
-			}
-			if err == nil {
-				err = c.Memory.Write(a, int(w), v)
-			}
-		}
-		if err != nil {
-			break
-		}
-		delta := uint64(w)
-		if c.Flags&FlagDF != 0 {
-			delta = -delta
-		}
-		c.R[reg] = c.R[reg]&^m | (c.R[reg]+delta)&m
-		if i.Repeat != 0 {
-			c.R[RCX] = c.R[RCX]&^m | (c.R[RCX]-1)&m
-			if c.R[RCX]&m != 0 {
-				next = i.PC
-			}
-		}
+
 	case "lar", "lsl":
 		if s.CR[0]&1 == 0 || c.Flags&(1<<17) != 0 {
 			return true, &Exception{Vector: 6}
@@ -864,8 +804,6 @@ func (c *CPU) executeLegacy(i Instruction) (bool, error) {
 	return true, nil
 }
 
-// Non-PAE 386 paging with combined PDE/PTE permissions and architectural A/D
-// writes. PAE is rejected explicitly until its separate walker is implemented.
 // trackLegacyPageTable permits cached translations only with a coherent RAM
 // owner. Generic physical buses retain their previous walk-on-access behavior.
 func (s *System) trackLegacyPageTable(a uint64) bool {
@@ -877,10 +815,34 @@ func (s *System) trackLegacyPageTable(a uint64) bool {
 	}
 	return false
 }
-func (s *System) translateLegacy(address uint64, write, execute bool) (uint64, error) {
-	if s.CR[4]&(1<<5) != 0 {
-		return 0, fmt.Errorf("legacy PAE paging not implemented")
+
+// Enable386TLB selects the 80386 interpreter's 32-entry translation cache.
+// Guest page-table stores become visible on eviction or a CR3 reload. Some
+// kernels relocate their own active page tables while executing through them.
+func (s *System) Enable386TLB() {
+	s.Flush()
+	s.i386TLB = new([8][4]uint64)
+}
+func (s *System) cache386(page uint64, e pageEntry) {
+	set := &s.i386TLB[page&7]
+	tag := page + 1
+	if set[0] != tag {
+		last := len(set) - 1
+		for i, old := range set {
+			if old == tag || old == 0 {
+				last = i
+				break
+			}
+		}
+		if old := set[last]; old != 0 && old != tag {
+			delete(s.tlb, old-1)
+		}
+		copy(set[1:last+1], set[:last])
+		set[0] = tag
 	}
+	s.tlb[page] = e
+}
+func (s *System) translateLegacy(address uint64, write, execute bool) (uint64, error) {
 	address = uint64(uint32(address))
 	key := address >> 12
 	e, cached := s.tlb[key]
@@ -948,7 +910,9 @@ func (s *System) translateLegacy(address uint64, write, execute bool) (uint64, e
 		}
 		e.dirty = true
 	}
-	if coherent {
+	if s.i386TLB != nil {
+		s.cache386(key, e)
+	} else if coherent {
 		if !cached {
 			pdeAddr := (s.CR[3] & 0xfffff000) + (address>>22)*4
 			s.addTableRef(&e.refs, pdeAddr, 4)

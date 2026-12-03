@@ -173,9 +173,10 @@ func (d *decoder) extra(i *Instruction, op byte, operand16 bool) {
 				i.Op = "verw"
 			}
 		case 0x20, 0x21, 0x22, 0x23:
-			rm, r, _ := d.modrm(8)
-			i.Dst = rm
-			i.CC = uint8(r.Reg)
+			// Control/debug MOV ignores Mod and always names two registers.
+			b := d.byte()
+			i.Dst = d.reg(b&7+(d.rex&1)*8, 8)
+			i.CC = (b>>3)&7 + ((d.rex>>2)&1)*8
 			i.Width = 8
 			i.Op = "readcr"
 			if d.second&1 != 0 {
@@ -287,7 +288,7 @@ func (d *decoder) extra(i *Instruction, op byte, operand16 bool) {
 			}
 		case 0xc7:
 			rm, _, g := d.modrm(w)
-			if g == 1 {
+			if g == 1 && rm.Kind == memOperand && d.rex&8 == 0 {
 				i.Op = "cmpxchg8b"
 				i.Dst = rm
 			}
@@ -383,7 +384,8 @@ func (c *CPU) executeExtra(i Instruction) (bool, error) {
 		if s == nil {
 			return true, fmt.Errorf("no system clock")
 		}
-		c.R[RAX], c.R[RDX] = uint64(uint32(s.TSC)), s.TSC>>32
+		ticks := s.sampleTSC()
+		c.R[RAX], c.R[RDX] = uint64(uint32(ticks)), ticks>>32
 		if i.Op == "rdtscp" {
 			c.R[RCX] = 0
 		}
@@ -603,35 +605,56 @@ func (c *CPU) executeExtra(i Instruction) (bool, error) {
 			}
 		}
 		if e == nil {
+			oldCS, oldCPL := s.Segments[1], s.CPL
 			e = s.segment(1, uint16(v[1]))
 			if e == nil {
+				e = s.segment(2, uint16(v[4]))
+			}
+			if e == nil {
 				next, c.Flags, c.R[RSP] = v[0], v[2]|2, v[3]
-				s.Segments[2].Selector = uint16(v[4])
+			} else {
+				s.Segments[1], s.CPL = oldCS, oldCPL
 			}
 		}
 	case "syscall":
 		if s == nil {
 			return false, nil
 		}
-		if s.EFER&1 == 0 {
+		if s.EFER&1 == 0 || s.CodeBits() != 64 {
 			e = &Exception{Vector: 6}
 			break
 		}
-		c.R[RCX], c.R[11] = next, c.Flags
-		c.Flags &^= s.SFMASK
+		c.R[RCX], c.R[11] = next, c.Flags&^(1<<16)
+		c.Flags = c.R[11] &^ s.SFMASK
 		next = s.LSTAR
 		s.CPL = 0
-		s.Segments[1].Selector = uint16(s.STAR>>32) &^ 3
-		s.Segments[2].Selector = s.Segments[1].Selector + 8
+		cs := uint16(s.STAR>>32) &^ 3
+		s.Segments[1] = Segment{Selector: cs, Limit: 0xffffffff, Flags: 0xaf9b}
+		s.Segments[2] = Segment{Selector: cs + 8, Limit: 0xffffffff, Flags: 0xcf93}
 	case "sysret":
+		if s == nil || s.EFER&1 == 0 || s.CodeBits() != 64 {
+			e = &Exception{Vector: 6}
+			break
+		}
 		if e = priv(); e != nil {
 			break
 		}
+		base := uint16(s.STAR >> 48)
+		cs := Segment{Selector: base | 3, Limit: 0xffffffff, Flags: 0xcffb}
+		next = uint64(uint32(c.R[RCX]))
+		if w == 8 {
+			next = c.R[RCX]
+			if uint64(int64(next<<16)>>16) != next {
+				e = gp()
+				break
+			}
+			cs.Selector = (base + 16) | 3
+			cs.Flags = 0xaffb
+		}
 		s.CPL = 3
-		s.Segments[1].Selector = uint16(s.STAR>>48) + 16 | 3
-		s.Segments[2].Selector = uint16(s.STAR>>48) + 8 | 3
-		next = c.R[RCX]
-		c.Flags = c.R[11] | 2
+		s.Segments[1] = cs
+		s.Segments[2] = Segment{Selector: (base + 8) | 3, Limit: 0xffffffff, Flags: 0xcff3}
+		c.Flags = c.R[11]&0x3c7fd7 | 2
 	case "int":
 		if s == nil {
 			e = fmt.Errorf("software interrupt without system context")
@@ -643,7 +666,7 @@ func (c *CPU) executeExtra(i Instruction) (bool, error) {
 					break
 				}
 				width := uint64(8)
-				if s.CodeBits() == 64 {
+				if s.EFER&(1<<10) != 0 {
 					width = 16
 				}
 				offset := uint64(vector) * width
@@ -670,6 +693,73 @@ func (c *CPU) executeExtra(i Instruction) (bool, error) {
 		}
 	case "ud2":
 		e = &Exception{Vector: 6}
+	case "ins", "outs":
+		if s == nil {
+			return true, fmt.Errorf("port string instruction requires a system")
+		}
+		aw := i.AddressWidth
+		m := mask(aw)
+		if i.Repeat != 0 && c.R[RCX]&m == 0 {
+			break
+		}
+		port := uint16(c.R[RDX])
+		if e = s.allowIO(port, int(w)); e != nil {
+			break
+		}
+		if s.Ports == nil {
+			return true, fmt.Errorf("no port bus")
+		}
+		reg := RSI
+		if i.Op == "ins" {
+			reg = RDI
+		}
+		seg := i.Segment
+		if seg == 0 {
+			seg = 0x3e
+		}
+		if i.Op == "ins" {
+			seg = 0x26
+		}
+		operand := Operand{Kind: memOperand, Base: reg, Index: -1, Segment: seg, Addr32: aw == 4, Addr16: aw == 2}
+		a, addressErr := c.memoryAddress(operand, next, int(w), i.Op == "ins")
+		if addressErr != nil {
+			return true, addressErr
+		}
+		var v uint64
+		if i.Op == "outs" {
+			v, e = c.Memory.Read(a, int(w), false)
+			if e == nil {
+				e = s.portWrite(port, int(w), uint32(v))
+			}
+		} else {
+			for j := uint8(0); j < w; j++ {
+				if _, e = s.translate(a+uint64(j), true, false); e != nil {
+					break
+				}
+			}
+			if e == nil {
+				var value uint32
+				value, e = s.portRead(port, int(w))
+				v = uint64(value)
+			}
+			if e == nil {
+				e = c.Memory.Write(a, int(w), v)
+			}
+		}
+		if e != nil {
+			break
+		}
+		delta := uint64(w)
+		if c.Flags&FlagDF != 0 {
+			delta = -delta
+		}
+		c.write(Operand{Kind: regOperand, Reg: reg}, aw, next, c.R[reg]+delta)
+		if i.Repeat != 0 {
+			c.write(Operand{Kind: regOperand, Reg: RCX}, aw, next, c.R[RCX]-1)
+			if c.R[RCX]&m != 0 {
+				next = i.PC
+			}
+		}
 	case "in", "out":
 		port, err := read(i.Src, 2)
 		e = err
@@ -754,6 +844,27 @@ func (c *CPU) executeExtra(i Instruction) (bool, error) {
 			}
 			if again {
 				next = i.PC
+			}
+		}
+	case "cmpxchg8b":
+		old, err := read(i.Dst, 8)
+		if err != nil {
+			e = err
+			break
+		}
+		match := old == c.R[RDX]<<32|uint64(uint32(c.R[RAX]))
+		value := old
+		if match {
+			value = c.R[RCX]<<32 | uint64(uint32(c.R[RBX]))
+		}
+		// The destination has a write cycle even on mismatch. A write
+		// fault must leave the accumulator and flags restartable.
+		if e = write(i.Dst, 8, value); e == nil {
+			c.Flags &^= ZF
+			if match {
+				c.Flags |= ZF
+			} else {
+				c.R[RAX], c.R[RDX] = uint64(uint32(old)), old>>32
 			}
 		}
 	case "xchg", "xadd", "cmpxchg":

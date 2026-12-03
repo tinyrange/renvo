@@ -29,7 +29,8 @@ func (c *CPU) executeLegacySystemRestartable(i Instruction) error {
 	s := c.System
 	savedCPU, savedSystem := *c, *s
 	err := c.Execute(i)
-	if err != nil {
+	if err != nil && s.TR.Selector == savedSystem.TR.Selector {
+		// Faults after switching hardware tasks are delivered in the incoming task.
 		cr2, count, trace := s.CR[2], s.FaultCount, s.FaultTrace
 		*c, *s = savedCPU, savedSystem
 		s.CR[2], s.FaultCount, s.FaultTrace = cr2, count, trace

@@ -35,3 +35,26 @@ func TestOwnedMemoryCollisionGrowthRemovalAndSharedPhysicalWatches(t *testing.T)
 		t.Fatal("independent code/table watches")
 	}
 }
+
+func TestOwnedMemorySequentialAliases(t *testing.T) {
+	ram := make([]byte, 4096)
+	clock := uint64(1)
+	mem := NewOwnedMemory(ram, &clock, NewWriteWatches(len(ram)))
+	// A contiguous kernel window and a user alias overlap in the low bits.
+	for _, start := range []uint64{0x2000, 0xfffffb800} {
+		for page := start; page < start+6000; page++ {
+			mem.Fill(page, 0, 1)
+		}
+	}
+	run := 0
+	for i := 0; i < 2*len(mem.entries); i++ {
+		if mem.entries[i%len(mem.entries)].Data == nil {
+			run = 0
+			continue
+		}
+		run++
+		if run > 64 {
+			t.Fatal("sequential aliases create a long linear probe cluster")
+		}
+	}
+}
