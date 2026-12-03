@@ -103,6 +103,9 @@ func NewPCJIT(c *CPU, ram []byte, offset func(uint64, int) (uint64, bool)) (*PCJ
 		}
 		return off, w, nil
 	})
+	// The native data descriptor ABI uses 48-bit keys. Decode the checked
+	// key before asking the architectural MMU to authorize the access.
+	j.ram.NativeAddress = func(key uint64) uint64 { return uint64(int64(key<<16) >> 16) }
 	j.ram.ReadGuest = s.NativeRead
 	j.ram.WriteGuest = s.Write
 	j.ram.EnableOwnedMemory()
@@ -130,6 +133,7 @@ func NewPCJIT(c *CPU, ram []byte, offset func(uint64, int) (uint64, bool)) (*PCJ
 			return false
 		}
 		if s.CodeBits() == 64 {
+			b.MemoryAddress = systemmemory.X86KernelAddress
 			return lowerInstruction(b, ins, completed, true)
 		}
 		return lowerInstruction(b, ins, completed, false, s)
@@ -440,7 +444,7 @@ func (j *PCJIT) ProveCode(ranges []engine.CodeRange, mutation uint64) engine.Cod
 func (j *PCJIT) invalidateMappingSpace(space mappingSpace, address, size uint64) {
 	for key, identity := range j.mappings {
 		if key.cr3 == space.root && key.cr0&(1<<31)|key.cr4<<32 == space.paging && key.efer == space.features {
-			j.ram.InvalidateTaggedRange(identity, address, size)
+			j.ram.InvalidateTaggedRange(identity, address, address&((1<<48)-1), size)
 		}
 	}
 }

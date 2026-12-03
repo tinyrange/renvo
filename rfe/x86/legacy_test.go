@@ -21,6 +21,20 @@ func legacyCPU(t *testing.T, code []byte) (*CPU, *System, *linuxuser.Memory) {
 	c.R[RSP] = 0x8000
 	return c, s, m
 }
+func TestRealModeReturnUsesCachedStackSize(t *testing.T) {
+	c, s, mem := legacyCPU(t, []byte{0x66, 0xc3})
+	s.Segments[2] = Segment{Limit: 0xffffffff, Flags: 0x4093}
+	if err := s.segment(2, 0); err != nil {
+		t.Fatal(err)
+	}
+	c.R[RSP] = 0x48000
+	mem.Write(0x8000, 4, 0x2000)
+	mem.Write(0x48000, 4, 0x3000)
+	step(t, c)
+	if c.PC != 0x3000 || c.R[RSP] != 0x48004 {
+		t.Fatalf("real mode RET with SS.B set: PC=%x ESP=%x", c.PC, c.R[RSP])
+	}
+}
 func TestLegacySegmentedStackInterruptAndReturn(t *testing.T) {
 	c, s, m := legacyCPU(t, []byte{0xb8, 0x34, 0x12, 0x50, 0x5b, 0xcd, 0x21, 0x40})
 	s.Segments[2].Base = 0x20000
@@ -94,6 +108,84 @@ func TestLegacyCodeSizesAndFarModeSwitch(t *testing.T) {
 		t.Fatalf("64-bit code %x", c.R[RAX])
 	}
 }
+func TestFarJumpSavesAndLoads386Task(t *testing.T) {
+	c, s := protectedTestCPU(t)
+	m := s.Physical
+	s.GDTR.Limit = 39
+	m.Write(0x518, 8, 0x00008b0040000067)
+	m.Write(0x520, 8, 0x0000890050000067)
+	s.TR, _ = s.descriptor(24)
+	m.Write(0x5020, 4, 0x9345)
+	m.Write(0x5024, 4, 0x202)
+	m.Write(0x5038, 4, 0x7200)
+	m.Write(0x504c, 2, 8)
+	m.Write(0x5050, 2, 16)
+	pc, err := s.farTransfer(32, 0, 0x2222, 4, false)
+	saved, _ := m.Read(0x4020, 4, false)
+	sp, _ := m.Read(0x4038, 4, false)
+	old, _ := m.Read(0x51d, 1, false)
+	newAccess, _ := m.Read(0x525, 1, false)
+	if err != nil || pc != 0x9345 || saved != 0x2222 || sp != 0x8000 || c.R[RSP] != 0x7200 || s.CR[0]&8 == 0 || old != 0x89 || newAccess != 0x8b || s.TR.Selector != 32 {
+		t.Fatalf("switch pc %#x saved %#x sp %#x tr %v access %#x/%#x: %v", pc, saved, sp, s.TR, old, newAccess, err)
+	}
+}
+
+func TestControlMoveIgnoresMod(t *testing.T) {
+	c, s, _ := legacyCPU(t, []byte{0x0f, 0x22, 0x1b, 0x0f, 0x20, 0x5c})
+	c.R[RBX] = 0xd3000
+	start := c.PC
+	step(t, c)
+	step(t, c)
+	if s.CR[3] != 0xd3000 || c.R[RSP] != 0xd3000 || c.PC != start+6 {
+		t.Fatalf("CR3=%#x SP=%#x PC=%#x", s.CR[3], c.R[RSP], c.PC)
+	}
+}
+
+func TestLockedCmpxchg8b(t *testing.T) {
+	c, _, m := legacyCPU(t, []byte{0xf0, 0x0f, 0xc7, 0x0e, 0x00, 0x40})
+	m.Write(0x4000, 8, 0x1111222233334444)
+	c.R[RBX], c.R[RCX] = 0x89abcdef, 0xfedcba98
+	pc := c.PC
+	step(t, c)
+	if c.R[RAX] != 0x33334444 || c.R[RDX] != 0x11112222 || c.Flags&ZF != 0 {
+		t.Fatal("failed comparison", c.R, c.Flags)
+	}
+	c.PC = pc
+	step(t, c)
+	v, _ := m.Read(0x4000, 8, false)
+	if v != 0xfedcba9889abcdef || c.Flags&ZF == 0 {
+		t.Fatalf("exchange: %x %x", v, c.Flags)
+	}
+}
+
+func TestLegacyPAEDirectoryAndLargePage(t *testing.T) {
+	_, s, m := legacyCPU(t, nil)
+	s.CR[0], s.CR[3], s.CR[4] = 1|1<<31|1<<16, 0x4060, 1<<5
+	s.CPL = 3
+	m.Write(0x4068, 8, 0x5001)
+	m.Write(0x5000, 8, 0x6007)
+	m.Write(0x6018, 8, 0x9007)
+	if err := s.Write(0x40003123, 1, 0x5a); err != nil {
+		t.Fatal(err)
+	}
+	v, _ := m.Read(0x9123, 1, false)
+	pdp, _ := m.Read(0x4068, 8, false)
+	pte, _ := m.Read(0x6018, 8, false)
+	if v != 0x5a || pdp != 0x5001 || pte&96 != 96 {
+		t.Fatalf("PAE data=%x PDPTE=%x PTE=%x", v, pdp, pte)
+	}
+	if _, writable, err := s.NativeMapping(0x40003123, false); err != nil || !writable {
+		t.Fatalf("dirty PAE native grant: %t, %v", writable, err)
+	}
+	m.Write(0x5008, 8, 0x200085)
+	if p, err := s.translate(0x40200345, false, false); err != nil || p != 0x200345 {
+		t.Fatalf("large page: %x, %v", p, err)
+	}
+	if err := s.Write(0x40200345, 1, 3); err == nil {
+		t.Fatal("wrote read-only large page")
+	}
+}
+
 func TestLegacyPagingPermissionsAndADBits(t *testing.T) {
 	c, s, m := legacyCPU(t, nil)
 	_ = c

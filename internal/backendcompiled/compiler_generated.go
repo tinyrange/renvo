@@ -3,7 +3,7 @@
 
 package backendcompiled
 
-const CompilerSourceDigest = "2ddcd8a2bad5447e0156719a6d1bca6bbc372058810c4c467d02301d9ec8e231"
+const CompilerSourceDigest = "7ff63cc261ac8d3a3f98cf7a0609875a44f6d89c885c08650d204322bb3e7a57"
 
 // source: backend/compiler_common_impl.go
 
@@ -28229,6 +28229,9 @@ renvoRFEJump(a, 1, cachedNext)
 renvoAsmJmpLabel(a, cachedPublish)
 }
 renvoAsmMarkLabel(a, cachedNext)
+
+
+renvoRFEPollStop(a, temporary, context, cachedPublish)
 renvoRFERegLoad(a, target, descriptor, 48, 8)
 renvoRFEJumpZero(a, target, cachedMiss)
 renvoRFERegImmediate(a, 4, target, 1)
@@ -32187,6 +32190,13 @@ renvoRFEJumpZero(a, scratch, legacy)
 renvoRFERegMove(a, descriptor, number)
 renvoRFERegShift(a, descriptor, 9, 12)
 renvoRFERegBinary(a, 7, descriptor, number)
+
+if !renvoRFEDirectImmediate(a, 12, descriptor, 0x1e35a7bd) {
+renvoRFERegImm(a, scratch, 0x1e35a7bd)
+renvoRFERegBinary(a, 12, descriptor, scratch)
+renvoRFERegLoad(a, scratch, frame, -16, 8)
+renvoRFERegLoad(a, scratch, scratch, RenvoRFEOwnedMemory, 8)
+}
 renvoRFERegLoad(a, scratch, scratch, 8, 8)
 renvoRFERegBinary(a, 5, descriptor, scratch)
 renvoRFERegShift(a, descriptor, 8, 5)

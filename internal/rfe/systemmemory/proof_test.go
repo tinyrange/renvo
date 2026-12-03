@@ -45,7 +45,7 @@ func TestLocalProofsRevokeExactBytesAliasesAndOnlyAffectedRoot(t *testing.T) {
 	root = 1
 	m.SelectNativeContext(keys[0])
 	a = m.ProveCode([]engine.CodeRange{{0x1000, 0x1004}}, m.CodeMutation())
-	m.InvalidateTaggedRange(keys[0], 0x1000, 4096)
+	m.InvalidateTaggedRange(keys[0], 0x1000, 0x1000, 4096)
 	if a.Valid() || !other.Valid() || two.LookupLink(0x1000) == nil {
 		t.Fatal("root-local mapping revocation")
 	}

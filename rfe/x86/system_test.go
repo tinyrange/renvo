@@ -81,6 +81,72 @@ func TestSystemPagingPermissionsAndAtomicCrossPageWrite(t *testing.T) {
 		t.Fatalf("NX fault %v", e)
 	}
 }
+func TestCompatibilityUserPageFaultUsesLongIDTAndTSS(t *testing.T) {
+	m := newSystemRAM()
+	c := &CPU{PC: 0x5000, Flags: 0x202}
+	s := NewPCSystem(c, m, nil)
+	s.CR[0], s.EFER, s.CPL = 1, 1<<10, 3
+	s.GDTR = Table{Base: 0x1000, Limit: 39}
+	s.IDTR = Table{Base: 0x2000, Limit: 4095}
+	s.TR = Segment{Base: 0x3000, Limit: 103}
+	s.Segments[1] = Segment{Selector: 0x1b, Limit: 0xffffffff, Flags: 0xcffa}
+	s.Segments[2] = Segment{Selector: 0x23, Limit: 0xffffffff, Flags: 0xcff2}
+	c.R[RSP] = 0x7000
+	for a, v := range map[uint64]uint64{0x1008: 0x00af9a000000ffff, 0x1018: 0x00cffa000000ffff, 0x1020: 0x00cff2000000ffff, 0x3004: 0x9000, 0x20e0: 0x00008e0000084000} {
+		m.Write(a, 8, v)
+	}
+	if err := s.Interrupt(14, 7, true); err != nil {
+		t.Fatal(err)
+	}
+	code, _ := m.Read(c.R[RSP], 8, false)
+	if c.PC != 0x4000 || c.R[RSP] != 0x8fd0 || code != 7 || s.CodeBits() != 64 || s.CPL != 0 {
+		t.Fatalf("compatibility fault entry pc=%x sp=%x code=%x mode=%d", c.PC, c.R[RSP], code, s.CodeBits())
+	}
+	c.R[RSP] += 8
+	if err := c.Execute(Instruction{Op: "iret", Width: 8}); err != nil {
+		t.Fatal(err)
+	}
+	if c.PC != 0x5000 || s.CodeBits() != 32 || s.CPL != 3 || c.R[RSP] != 0x7000 || s.Segments[2].Limit != 0xffffffff {
+		t.Fatal("compatibility IRET", c.PC, s.Segments[2], c.R[RSP])
+	}
+}
+func TestSystemCallRoundTripThroughLongModeKernel(t *testing.T) {
+	c := &CPU{PC: 0x401000, Flags: 0x202}
+	s := NewPCSystem(c, newSystemRAM(), nil)
+	s.CR[0], s.EFER, s.CPL = 1, 0x501, 3
+	s.STAR, s.LSTAR, s.SFMASK = 0x40003000000000, 0xffffffff80001000, 0x200
+	s.Segments[1] = Segment{Selector: 0x53, Flags: 0xaffb}
+	if err := c.Execute(Instruction{Op: "syscall", Next: c.PC + 2}); err != nil {
+		t.Fatal(err)
+	}
+	if c.R[RCX] != 0x401002 || c.R[11] != 0x202 || c.PC != s.LSTAR || c.Flags != 2 || s.CPL != 0 || s.Segments[1].Selector != 0x30 || s.Segments[2].Selector != 0x38 {
+		t.Fatal("system call entry", c.PC, c.Flags, s.Segments)
+	}
+	if err := c.Execute(Instruction{Op: "sysret", Width: 8}); err != nil {
+		t.Fatal(err)
+	}
+	if c.PC != 0x401002 || c.Flags != 0x202 || s.CPL != 3 || s.CodeBits() != 64 || s.Segments[1].Selector != 0x53 || s.Segments[2].Selector != 0x4b {
+		t.Fatal("64-bit return", c.PC, c.Flags, s.Segments)
+	}
+}
+func TestTSCClockTracksElapsedTimeAcrossGuestWrite(t *testing.T) {
+	c := &CPU{}
+	s := NewSystem(c, newSystemRAM(), nil)
+	ticks := uint64(200)
+	s.SetTSCClock(func() uint64 { return ticks })
+	ticks += 100
+	if err := c.Execute(Instruction{Op: "rdtsc"}); err != nil || c.R[RAX] != 100 {
+		t.Fatal("rdtsc", c.R[RAX], err)
+	}
+	ticks += 40
+	if err := s.writeMSR(0x10, 500); err != nil {
+		t.Fatal(err)
+	}
+	ticks += 25
+	if got, err := s.readMSR(0x10); err != nil || got != 525 {
+		t.Fatal("MSR TSC", got, err)
+	}
+}
 func TestSystemInterruptStackAndIRETRoundTrip(t *testing.T) {
 	m := newSystemRAM()
 	c := &CPU{PC: 0x5000, Flags: 0x202}

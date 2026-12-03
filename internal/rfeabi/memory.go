@@ -84,7 +84,9 @@ func NewOwnedMemory(backing []byte, clock *uint64, watches *WriteWatches) *Owned
 	m.grow(16)
 	return m
 }
-func memoryHash(n uint64) uint64 { return n ^ (n >> 12) }
+// Match renvoRFELookupPage in the native code generator. Spreading consecutive
+// pages keeps a kernel mapping and its low alias from forming a single cluster.
+func memoryHash(n uint64) uint64 { return (n ^ (n >> 12)) * 0x1e35a7bd }
 func (m *OwnedMemory) slot(number uint64) int {
 	slot := memoryHash(number) & m.Mask
 	for m.entries[slot].Data != nil && m.entries[slot].Number != number {

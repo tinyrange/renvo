@@ -26,7 +26,7 @@ func (l lowerer) pcStackMask() emu.Value {
 	if l.pc == nil {
 		return l.b.Constant(^uint64(0))
 	}
-	if l.pc.CR[0]&1 == 0 || l.pc.CPU.Flags&(1<<17) != 0 {
+	if l.pc.CPU.Flags&(1<<17) != 0 {
 		return l.b.Constant(65535)
 	}
 	wide := l.and(l.b.Load(pcSegmentSlot+2*3+2), 1<<14)

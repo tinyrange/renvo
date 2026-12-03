@@ -47,6 +47,25 @@ func legacyTLBSetup(t *testing.T) (*System, *legacyTLBRAM) {
 	m.Write(0x2004, 4, 0x3027)
 	return s, m
 }
+func Test386TranslationSurvivesRewritingItsOwnPTE(t *testing.T) {
+	m := &pcFetchRAM{data: make([]byte, 1<<16)}
+	s := NewPCSystem(&CPU{Flags: 2}, m, nil)
+	s.Enable386TLB()
+	s.CR[0], s.CR[3] = 0x80000011, 0x1000
+	m.Write(0x1000, 4, 0x2003)
+	m.Write(0x2004, 4, 0x2003)
+	if err := s.Write(0x1004, 4, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Write(0x1008, 4, 0x3003); err != nil {
+		t.Fatal("cached page-table alias", err)
+	}
+	s.switchAddressSpace()
+	if _, err := s.Read(0x1008, 4, false); err == nil {
+		t.Fatal("CR3 reload retained deleted PTE")
+	}
+}
+
 func TestLegacyTLBReusesWalkAndNativePermissions(t *testing.T) {
 	s, m := legacyTLBSetup(t)
 	p, w, err := s.NativeMapping(0x1234, false)

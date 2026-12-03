@@ -3297,9 +3297,10 @@ func (d *decoder) extra(i *Instruction, op byte, operand16 bool) {
 				i.Op = "verw"
 			}
 		case 0x20, 0x21, 0x22, 0x23:
-			rm, r, _ := d.modrm(8)
-			i.Dst = rm
-			i.CC = uint8(r.Reg)
+			// Control/debug MOV ignores Mod and always names two registers.
+			b := d.byte()
+			i.Dst = d.reg(b&7+(d.rex&1)*8, 8)
+			i.CC = (b>>3)&7 + ((d.rex>>2)&1)*8
 			i.Width = 8
 			i.Op = "readcr"
 			if d.second&1 != 0 {
@@ -3411,7 +3412,7 @@ func (d *decoder) extra(i *Instruction, op byte, operand16 bool) {
 			}
 		case 0xc7:
 			rm, _, g := d.modrm(w)
-			if g == 1 {
+			if g == 1 && rm.Kind == memOperand && d.rex&8 == 0 {
 				i.Op = "cmpxchg8b"
 				i.Dst = rm
 			}
@@ -3507,7 +3508,8 @@ func (c *CPU) executeExtra(i Instruction) (bool, error) {
 		if s == nil {
 			return true, fmt.Errorf("no system clock")
 		}
-		c.R[RAX], c.R[RDX] = uint64(uint32(s.TSC)), s.TSC>>32
+		ticks := s.sampleTSC()
+		c.R[RAX], c.R[RDX] = uint64(uint32(ticks)), ticks>>32
 		if i.Op == "rdtscp" {
 			c.R[RCX] = 0
 		}
@@ -3727,35 +3729,56 @@ func (c *CPU) executeExtra(i Instruction) (bool, error) {
 			}
 		}
 		if e == nil {
+			oldCS, oldCPL := s.Segments[1], s.CPL
 			e = s.segment(1, uint16(v[1]))
 			if e == nil {
+				e = s.segment(2, uint16(v[4]))
+			}
+			if e == nil {
 				next, c.Flags, c.R[RSP] = v[0], v[2]|2, v[3]
-				s.Segments[2].Selector = uint16(v[4])
+			} else {
+				s.Segments[1], s.CPL = oldCS, oldCPL
 			}
 		}
 	case "syscall":
 		if s == nil {
 			return false, nil
 		}
-		if s.EFER&1 == 0 {
+		if s.EFER&1 == 0 || s.CodeBits() != 64 {
 			e = &Exception{Vector: 6}
 			break
 		}
-		c.R[RCX], c.R[11] = next, c.Flags
-		c.Flags &^= s.SFMASK
+		c.R[RCX], c.R[11] = next, c.Flags&^(1<<16)
+		c.Flags = c.R[11] &^ s.SFMASK
 		next = s.LSTAR
 		s.CPL = 0
-		s.Segments[1].Selector = uint16(s.STAR>>32) &^ 3
-		s.Segments[2].Selector = s.Segments[1].Selector + 8
+		cs := uint16(s.STAR>>32) &^ 3
+		s.Segments[1] = Segment{Selector: cs, Limit: 0xffffffff, Flags: 0xaf9b}
+		s.Segments[2] = Segment{Selector: cs + 8, Limit: 0xffffffff, Flags: 0xcf93}
 	case "sysret":
+		if s == nil || s.EFER&1 == 0 || s.CodeBits() != 64 {
+			e = &Exception{Vector: 6}
+			break
+		}
 		if e = priv(); e != nil {
 			break
 		}
+		base := uint16(s.STAR >> 48)
+		cs := Segment{Selector: base | 3, Limit: 0xffffffff, Flags: 0xcffb}
+		next = uint64(uint32(c.R[RCX]))
+		if w == 8 {
+			next = c.R[RCX]
+			if uint64(int64(next<<16)>>16) != next {
+				e = gp()
+				break
+			}
+			cs.Selector = (base + 16) | 3
+			cs.Flags = 0xaffb
+		}
 		s.CPL = 3
-		s.Segments[1].Selector = uint16(s.STAR>>48) + 16 | 3
-		s.Segments[2].Selector = uint16(s.STAR>>48) + 8 | 3
-		next = c.R[RCX]
-		c.Flags = c.R[11] | 2
+		s.Segments[1] = cs
+		s.Segments[2] = Segment{Selector: (base + 8) | 3, Limit: 0xffffffff, Flags: 0xcff3}
+		c.Flags = c.R[11]&0x3c7fd7 | 2
 	case "int":
 		if s == nil {
 			e = fmt.Errorf("software interrupt without system context")
@@ -3767,7 +3790,7 @@ func (c *CPU) executeExtra(i Instruction) (bool, error) {
 					break
 				}
 				width := uint64(8)
-				if s.CodeBits() == 64 {
+				if s.EFER&(1<<10) != 0 {
 					width = 16
 				}
 				offset := uint64(vector) * width
@@ -3794,6 +3817,73 @@ func (c *CPU) executeExtra(i Instruction) (bool, error) {
 		}
 	case "ud2":
 		e = &Exception{Vector: 6}
+	case "ins", "outs":
+		if s == nil {
+			return true, fmt.Errorf("port string instruction requires a system")
+		}
+		aw := i.AddressWidth
+		m := mask(aw)
+		if i.Repeat != 0 && c.R[RCX]&m == 0 {
+			break
+		}
+		port := uint16(c.R[RDX])
+		if e = s.allowIO(port, int(w)); e != nil {
+			break
+		}
+		if s.Ports == nil {
+			return true, fmt.Errorf("no port bus")
+		}
+		reg := RSI
+		if i.Op == "ins" {
+			reg = RDI
+		}
+		seg := i.Segment
+		if seg == 0 {
+			seg = 0x3e
+		}
+		if i.Op == "ins" {
+			seg = 0x26
+		}
+		operand := Operand{Kind: memOperand, Base: reg, Index: -1, Segment: seg, Addr32: aw == 4, Addr16: aw == 2}
+		a, addressErr := c.memoryAddress(operand, next, int(w), i.Op == "ins")
+		if addressErr != nil {
+			return true, addressErr
+		}
+		var v uint64
+		if i.Op == "outs" {
+			v, e = c.Memory.Read(a, int(w), false)
+			if e == nil {
+				e = s.portWrite(port, int(w), uint32(v))
+			}
+		} else {
+			for j := uint8(0); j < w; j++ {
+				if _, e = s.translate(a+uint64(j), true, false); e != nil {
+					break
+				}
+			}
+			if e == nil {
+				var value uint32
+				value, e = s.portRead(port, int(w))
+				v = uint64(value)
+			}
+			if e == nil {
+				e = c.Memory.Write(a, int(w), v)
+			}
+		}
+		if e != nil {
+			break
+		}
+		delta := uint64(w)
+		if c.Flags&FlagDF != 0 {
+			delta = -delta
+		}
+		c.write(Operand{Kind: regOperand, Reg: reg}, aw, next, c.R[reg]+delta)
+		if i.Repeat != 0 {
+			c.write(Operand{Kind: regOperand, Reg: RCX}, aw, next, c.R[RCX]-1)
+			if c.R[RCX]&m != 0 {
+				next = i.PC
+			}
+		}
 	case "in", "out":
 		port, err := read(i.Src, 2)
 		e = err
@@ -3878,6 +3968,27 @@ func (c *CPU) executeExtra(i Instruction) (bool, error) {
 			}
 			if again {
 				next = i.PC
+			}
+		}
+	case "cmpxchg8b":
+		old, err := read(i.Dst, 8)
+		if err != nil {
+			e = err
+			break
+		}
+		match := old == c.R[RDX]<<32|uint64(uint32(c.R[RAX]))
+		value := old
+		if match {
+			value = c.R[RCX]<<32 | uint64(uint32(c.R[RBX]))
+		}
+		// The destination has a write cycle even on mismatch. A write
+		// fault must leave the accumulator and flags restartable.
+		if e = write(i.Dst, 8, value); e == nil {
+			c.Flags &^= ZF
+			if match {
+				c.Flags |= ZF
+			} else {
+				c.R[RAX], c.R[RDX] = uint64(uint32(old)), old>>32
 			}
 		}
 	case "xchg", "xadd", "cmpxchg":
@@ -4243,6 +4354,8 @@ func TestFWAITPrefixesAndFINITBoundary(t *testing.T) {
 -- gates.go --
 package x86
 
+import "fmt"
+
 func (s *System) returnCode(sel uint16, target uint64) error {
 	rpl := uint8(sel & 3)
 	bad := func() error { return &Exception{Vector: 13, Code: uint32(sel &^ 3), HasCode: true} }
@@ -4292,6 +4405,93 @@ func (s *System) privilegeStack(level uint8) (uint64, uint16, error) {
 	return sp, uint16(ss), err
 }
 
+// jumpTask32 handles a direct protected-mode JMP to an available 386 TSS.
+// Both contexts' TSS images are accessed in the outgoing address space.
+func (s *System) jumpTask32(d Segment, next uint64) (uint64, error) {
+	sel := d.Selector
+	code := uint32(sel &^ 3)
+	if sel&4 != 0 || max(s.CPL, uint8(sel&3)) > uint8(d.Flags>>5&3) {
+		return 0, &Exception{Vector: 13, Code: code, HasCode: true}
+	}
+	if d.Flags&128 == 0 {
+		return 0, &Exception{Vector: 11, Code: code, HasCode: true}
+	}
+	for _, t := range []Segment{s.TR, d} {
+		if t.Limit < 0x67 {
+			return 0, &Exception{Vector: 10, Code: uint32(t.Selector &^ 3), HasCode: true}
+		}
+	}
+	if s.TR.Flags&15 != 11 {
+		return 0, fmt.Errorf("386 task jump from unsupported TSS type %d", s.TR.Flags&15)
+	}
+	oldSupervisor := s.supervisor
+	s.supervisor = true
+	defer func() { s.supervisor = oldSupervisor }()
+	c := s.CPU
+	base := s.TR.Base
+	if err := s.Write(base+32, 4, next); err != nil {
+		return 0, err
+	}
+	if err := s.Write(base+36, 4, c.Flags); err != nil {
+		return 0, err
+	}
+	for i, v := range c.R[:8] {
+		if err := s.Write(base+40+uint64(i*4), 4, v); err != nil {
+			return 0, err
+		}
+	}
+	for i, seg := range s.Segments {
+		if err := s.Write(base+72+uint64(i*4), 2, uint64(seg.Selector)); err != nil {
+			return 0, err
+		}
+	}
+	// Two selectors may refer to the same physical TSS. The incoming task
+	// observes the state saved by the outgoing task in that case.
+	// DWORD slots from CR3 through LDT. Segment selectors occupy the low word.
+	var state [18]uint64
+	for i := range state {
+		v, err := s.Read(d.Base+28+uint64(4*i), 4, false)
+		if err != nil {
+			return 0, err
+		}
+		state[i] = v
+	}
+	if err := s.setDescriptorAccess(s.TR.Selector, uint8(s.TR.Flags)&^2); err != nil {
+		return 0, err
+	}
+	if err := s.setDescriptorAccess(sel, uint8(d.Flags)|2); err != nil {
+		return 0, err
+	}
+	d.Flags |= 2
+	s.TR = d
+	s.CR[0] |= 8
+	if s.CR[0]&(1<<31) != 0 {
+		s.CR[3] = state[0]
+		s.switchAddressSpace()
+	}
+	c.PC, c.Flags = state[1], state[2]|2
+	copy(c.R[:8], state[3:11])
+	ldt := uint16(state[17])
+	s.LDTR = Segment{}
+	if ldt&^3 != 0 {
+		desc, err := s.descriptor(ldt)
+		if err != nil {
+			return 0, err
+		}
+		if ldt&4 != 0 || desc.Flags&0x9f != 0x82 {
+			return 0, &Exception{Vector: 10, Code: uint32(ldt &^ 3), HasCode: true}
+		}
+		s.LDTR = desc
+	}
+	s.CPL = uint8(state[12] & 3)
+	for _, i := range []uint8{1, 2, 0, 3, 4, 5} {
+		if err := s.segment(i, uint16(state[11+i])); err != nil {
+			return 0, err
+		}
+	}
+	return c.PC, nil
+}
+
 func (s *System) farTransfer(sel uint16, target, next uint64, w uint8, call bool) (uint64, error) {
 	c := s.CPU
 	oldCS, oldSS, oldSP, oldCPL := s.Segments[1].Selector, s.Segments[2].Selector, c.R[RSP], s.CPL
@@ -4315,6 +4515,9 @@ func (s *System) farTransfer(sel uint16, target, next uint64, w uint8, call bool
 	}
 	if d.Flags&16 == 0 {
 		kind := d.Flags & 15
+		if !call && kind == 9 && s.EFER&(1<<10) == 0 {
+			return s.jumpTask32(d, next)
+		}
 		if kind != 4 && kind != 12 {
 			return 0, gp()
 		}
@@ -4617,6 +4820,7 @@ func NewPCSystem(c *CPU, physical Memory, ports PortBus) *System {
 	}
 	s.Segments[1].Flags = 0x9b
 	c.FPControl = 0x37f
+	c.MXCSR = 0x1f80
 	return s
 }
 func (s *System) CodeBits() int {
@@ -4712,7 +4916,8 @@ func (s *System) executeLegacyDecoded(i Instruction, err error) error {
 func (c *CPU) stackMask() uint64 {
 	s := c.System
 	if s != nil && s.legacy() {
-		if s.CR[0]&1 == 0 || c.Flags&(1<<17) != 0 || s.Segments[2].Flags&(1<<14) == 0 {
+		// A transition to real mode retains the cached SS.B attribute.
+		if c.Flags&(1<<17) != 0 || s.Segments[2].Flags&(1<<14) == 0 {
 			return 65535
 		}
 		return 0xffffffff
@@ -4880,69 +5085,7 @@ func (c *CPU) executeLegacy(i Instruction) (bool, error) {
 		if err == nil && (signed(v, w) < signed(lo, w) || signed(v, w) > signed(hi, w)) {
 			return true, &Exception{Vector: 5}
 		}
-	case "ins", "outs":
-		aw := i.AddressWidth
-		m := mask(aw)
-		if i.Repeat != 0 && c.R[RCX]&m == 0 {
-			break
-		}
-		port := uint16(c.R[RDX])
-		if err = s.allowIO(port, int(w)); err != nil {
-			break
-		}
-		if s.Ports == nil {
-			return true, fmt.Errorf("no port bus")
-		}
-		reg := RSI
-		if i.Op == "ins" {
-			reg = RDI
-		}
-		seg := i.Segment
-		if seg == 0 {
-			seg = 0x3e
-		}
-		if i.Op == "ins" {
-			seg = 0x26
-		}
-		a, addressErr := s.segmentAddress(segmentIndex(seg), c.R[reg]&m, int(w), i.Op == "ins", false)
-		if addressErr != nil {
-			return true, addressErr
-		}
-		var v uint64
-		if i.Op == "outs" {
-			v, err = c.Memory.Read(a, int(w), false)
-			if err == nil {
-				err = s.portWrite(port, int(w), uint32(v))
-			}
-		} else {
-			for j := uint8(0); j < w; j++ {
-				if _, err = s.translate(a+uint64(j), true, false); err != nil {
-					break
-				}
-			}
-			if err == nil {
-				var value uint32
-				value, err = s.portRead(port, int(w))
-				v = uint64(value)
-			}
-			if err == nil {
-				err = c.Memory.Write(a, int(w), v)
-			}
-		}
-		if err != nil {
-			break
-		}
-		delta := uint64(w)
-		if c.Flags&FlagDF != 0 {
-			delta = -delta
-		}
-		c.R[reg] = c.R[reg]&^m | (c.R[reg]+delta)&m
-		if i.Repeat != 0 {
-			c.R[RCX] = c.R[RCX]&^m | (c.R[RCX]-1)&m
-			if c.R[RCX]&m != 0 {
-				next = i.PC
-			}
-		}
+
 	case "lar", "lsl":
 		if s.CR[0]&1 == 0 || c.Flags&(1<<17) != 0 {
 			return true, &Exception{Vector: 6}
@@ -5461,8 +5604,6 @@ func (c *CPU) executeLegacy(i Instruction) (bool, error) {
 	return true, nil
 }
 
-// Non-PAE 386 paging with combined PDE/PTE permissions and architectural A/D
-// writes. PAE is rejected explicitly until its separate walker is implemented.
 // trackLegacyPageTable permits cached translations only with a coherent RAM
 // owner. Generic physical buses retain their previous walk-on-access behavior.
 func (s *System) trackLegacyPageTable(a uint64) bool {
@@ -5474,10 +5615,34 @@ func (s *System) trackLegacyPageTable(a uint64) bool {
 	}
 	return false
 }
-func (s *System) translateLegacy(address uint64, write, execute bool) (uint64, error) {
-	if s.CR[4]&(1<<5) != 0 {
-		return 0, fmt.Errorf("legacy PAE paging not implemented")
+
+// Enable386TLB selects the 80386 interpreter's 32-entry translation cache.
+// Guest page-table stores become visible on eviction or a CR3 reload. Some
+// kernels relocate their own active page tables while executing through them.
+func (s *System) Enable386TLB() {
+	s.Flush()
+	s.i386TLB = new([8][4]uint64)
+}
+func (s *System) cache386(page uint64, e pageEntry) {
+	set := &s.i386TLB[page&7]
+	tag := page + 1
+	if set[0] != tag {
+		last := len(set) - 1
+		for i, old := range set {
+			if old == tag || old == 0 {
+				last = i
+				break
+			}
+		}
+		if old := set[last]; old != 0 && old != tag {
+			delete(s.tlb, old-1)
+		}
+		copy(set[1:last+1], set[:last])
+		set[0] = tag
 	}
+	s.tlb[page] = e
+}
+func (s *System) translateLegacy(address uint64, write, execute bool) (uint64, error) {
 	address = uint64(uint32(address))
 	key := address >> 12
 	e, cached := s.tlb[key]
@@ -5545,7 +5710,9 @@ func (s *System) translateLegacy(address uint64, write, execute bool) (uint64, e
 		}
 		e.dirty = true
 	}
-	if coherent {
+	if s.i386TLB != nil {
+		s.cache386(key, e)
+	} else if coherent {
 		if !cached {
 			pdeAddr := (s.CR[3] & 0xfffff000) + (address>>22)*4
 			s.addTableRef(&e.refs, pdeAddr, 4)
@@ -5720,7 +5887,8 @@ func (c *CPU) executeLegacySystemRestartable(i Instruction) error {
 	s := c.System
 	savedCPU, savedSystem := *c, *s
 	err := c.Execute(i)
-	if err != nil {
+	if err != nil && s.TR.Selector == savedSystem.TR.Selector {
+		// Faults after switching hardware tasks are delivered in the incoming task.
 		cr2, count, trace := s.CR[2], s.FaultCount, s.FaultTrace
 		*c, *s = savedCPU, savedSystem
 		s.CR[2], s.FaultCount, s.FaultTrace = cr2, count, trace
@@ -5749,6 +5917,20 @@ func legacyCPU(t *testing.T, code []byte) (*CPU, *System, *linuxuser.Memory) {
 	s := NewPCSystem(c, m, nil)
 	c.R[RSP] = 0x8000
 	return c, s, m
+}
+func TestRealModeReturnUsesCachedStackSize(t *testing.T) {
+	c, s, mem := legacyCPU(t, []byte{0x66, 0xc3})
+	s.Segments[2] = Segment{Limit: 0xffffffff, Flags: 0x4093}
+	if err := s.segment(2, 0); err != nil {
+		t.Fatal(err)
+	}
+	c.R[RSP] = 0x48000
+	mem.Write(0x8000, 4, 0x2000)
+	mem.Write(0x48000, 4, 0x3000)
+	step(t, c)
+	if c.PC != 0x3000 || c.R[RSP] != 0x48004 {
+		t.Fatalf("real mode RET with SS.B set: PC=%x ESP=%x", c.PC, c.R[RSP])
+	}
 }
 func TestLegacySegmentedStackInterruptAndReturn(t *testing.T) {
 	c, s, m := legacyCPU(t, []byte{0xb8, 0x34, 0x12, 0x50, 0x5b, 0xcd, 0x21, 0x40})
@@ -5823,6 +6005,84 @@ func TestLegacyCodeSizesAndFarModeSwitch(t *testing.T) {
 		t.Fatalf("64-bit code %x", c.R[RAX])
 	}
 }
+func TestFarJumpSavesAndLoads386Task(t *testing.T) {
+	c, s := protectedTestCPU(t)
+	m := s.Physical
+	s.GDTR.Limit = 39
+	m.Write(0x518, 8, 0x00008b0040000067)
+	m.Write(0x520, 8, 0x0000890050000067)
+	s.TR, _ = s.descriptor(24)
+	m.Write(0x5020, 4, 0x9345)
+	m.Write(0x5024, 4, 0x202)
+	m.Write(0x5038, 4, 0x7200)
+	m.Write(0x504c, 2, 8)
+	m.Write(0x5050, 2, 16)
+	pc, err := s.farTransfer(32, 0, 0x2222, 4, false)
+	saved, _ := m.Read(0x4020, 4, false)
+	sp, _ := m.Read(0x4038, 4, false)
+	old, _ := m.Read(0x51d, 1, false)
+	newAccess, _ := m.Read(0x525, 1, false)
+	if err != nil || pc != 0x9345 || saved != 0x2222 || sp != 0x8000 || c.R[RSP] != 0x7200 || s.CR[0]&8 == 0 || old != 0x89 || newAccess != 0x8b || s.TR.Selector != 32 {
+		t.Fatalf("switch pc %#x saved %#x sp %#x tr %v access %#x/%#x: %v", pc, saved, sp, s.TR, old, newAccess, err)
+	}
+}
+
+func TestControlMoveIgnoresMod(t *testing.T) {
+	c, s, _ := legacyCPU(t, []byte{0x0f, 0x22, 0x1b, 0x0f, 0x20, 0x5c})
+	c.R[RBX] = 0xd3000
+	start := c.PC
+	step(t, c)
+	step(t, c)
+	if s.CR[3] != 0xd3000 || c.R[RSP] != 0xd3000 || c.PC != start+6 {
+		t.Fatalf("CR3=%#x SP=%#x PC=%#x", s.CR[3], c.R[RSP], c.PC)
+	}
+}
+
+func TestLockedCmpxchg8b(t *testing.T) {
+	c, _, m := legacyCPU(t, []byte{0xf0, 0x0f, 0xc7, 0x0e, 0x00, 0x40})
+	m.Write(0x4000, 8, 0x1111222233334444)
+	c.R[RBX], c.R[RCX] = 0x89abcdef, 0xfedcba98
+	pc := c.PC
+	step(t, c)
+	if c.R[RAX] != 0x33334444 || c.R[RDX] != 0x11112222 || c.Flags&ZF != 0 {
+		t.Fatal("failed comparison", c.R, c.Flags)
+	}
+	c.PC = pc
+	step(t, c)
+	v, _ := m.Read(0x4000, 8, false)
+	if v != 0xfedcba9889abcdef || c.Flags&ZF == 0 {
+		t.Fatalf("exchange: %x %x", v, c.Flags)
+	}
+}
+
+func TestLegacyPAEDirectoryAndLargePage(t *testing.T) {
+	_, s, m := legacyCPU(t, nil)
+	s.CR[0], s.CR[3], s.CR[4] = 1|1<<31|1<<16, 0x4060, 1<<5
+	s.CPL = 3
+	m.Write(0x4068, 8, 0x5001)
+	m.Write(0x5000, 8, 0x6007)
+	m.Write(0x6018, 8, 0x9007)
+	if err := s.Write(0x40003123, 1, 0x5a); err != nil {
+		t.Fatal(err)
+	}
+	v, _ := m.Read(0x9123, 1, false)
+	pdp, _ := m.Read(0x4068, 8, false)
+	pte, _ := m.Read(0x6018, 8, false)
+	if v != 0x5a || pdp != 0x5001 || pte&96 != 96 {
+		t.Fatalf("PAE data=%x PDPTE=%x PTE=%x", v, pdp, pte)
+	}
+	if _, writable, err := s.NativeMapping(0x40003123, false); err != nil || !writable {
+		t.Fatalf("dirty PAE native grant: %t, %v", writable, err)
+	}
+	m.Write(0x5008, 8, 0x200085)
+	if p, err := s.translate(0x40200345, false, false); err != nil || p != 0x200345 {
+		t.Fatalf("large page: %x, %v", p, err)
+	}
+	if err := s.Write(0x40200345, 1, 3); err == nil {
+		t.Fatal("wrote read-only large page")
+	}
+}
+
 func TestLegacyPagingPermissionsAndADBits(t *testing.T) {
 	c, s, m := legacyCPU(t, nil)
 	_ = c
@@ -5893,6 +6153,25 @@ func legacyTLBSetup(t *testing.T) (*System, *legacyTLBRAM) {
 	m.Write(0x2004, 4, 0x3027)
 	return s, m
 }
+func Test386TranslationSurvivesRewritingItsOwnPTE(t *testing.T) {
+	m := &pcFetchRAM{data: make([]byte, 1<<16)}
+	s := NewPCSystem(&CPU{Flags: 2}, m, nil)
+	s.Enable386TLB()
+	s.CR[0], s.CR[3] = 0x80000011, 0x1000
+	m.Write(0x1000, 4, 0x2003)
+	m.Write(0x2004, 4, 0x2003)
+	if err := s.Write(0x1004, 4, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Write(0x1008, 4, 0x3003); err != nil {
+		t.Fatal("cached page-table alias", err)
+	}
+	s.switchAddressSpace()
+	if _, err := s.Read(0x1008, 4, false); err == nil {
+		t.Fatal("CR3 reload retained deleted PTE")
+	}
+}
+
 func TestLegacyTLBReusesWalkAndNativePermissions(t *testing.T) {
 	s, m := legacyTLBSetup(t)
 	p, w, err := s.NativeMapping(0x1234, false)
@@ -6043,6 +6322,17 @@ func (s *System) mappingSpace() mappingSpace {
 	return mappingSpace{s.CR[3], s.CR[0]&(1<<31) | s.CR[4]<<32, s.EFER}
 }
 
+// Multiple 4 KiB cache entries may share an architectural large page.
+type largeMapping struct {
+	space mappingSpace
+	base  uint64
+	shift uint8
+}
+
+func largeKey(k mappingKey, shift uint8) largeMapping {
+	return largeMapping{k.space, k.page >> (shift - 12), shift}
+}
+
 type pageTableRefs struct {
 	shift uint8
 	words [8]uint64
@@ -6079,6 +6369,14 @@ func (s *System) forgetMappingRefs(page mappingKey) {
 			delete(s.tableUsers, word)
 		}
 	}
+	if refs.shift > 12 {
+		key := largeKey(page, refs.shift)
+		if s.largeMappings[key] <= 1 {
+			delete(s.largeMappings, key)
+		} else {
+			s.largeMappings[key]--
+		}
+	}
 	delete(s.mappingRefs, page)
 }
 func (s *System) cacheMapping(page uint64, e pageEntry) {
@@ -6092,6 +6390,12 @@ func (s *System) cacheMapping(page uint64, e pageEntry) {
 		s.mappingRefs = make(map[mappingKey]pageTableRefs)
 		s.tableUsers = make(map[uint64]map[mappingKey]struct{})
 	}
+	if e.refs.shift > 12 {
+		if s.largeMappings == nil {
+			s.largeMappings = make(map[largeMapping]int)
+		}
+		s.largeMappings[largeKey(key, e.refs.shift)]++
+	}
 	s.mappingRefs[key] = e.refs
 	for i := uint8(0); i < e.refs.n; i++ {
 		word := e.refs.words[i]
@@ -6104,7 +6408,15 @@ func (s *System) cacheMapping(page uint64, e pageEntry) {
 	}
 	s.tlb[page] = e
 }
-func (s *System) clearTranslations() { clear(s.tlb); clear(s.mappingRefs); clear(s.tableUsers) }
+func (s *System) clearTranslations() {
+	if s.i386TLB != nil {
+		*s.i386TLB = [8][4]uint64{}
+	}
+	clear(s.tlb)
+	clear(s.mappingRefs)
+	clear(s.tableUsers)
+	clear(s.largeMappings)
+}
 
 // InvalidatePageTableWrite returns only translations which actually consumed
 // an overlapping PDE/PTE word. The caller revokes the same native mappings.
@@ -6391,6 +6703,39 @@ func (m *pcFetchRAM) Write(a uint64, n int, v uint64) error {
 	return nil
 }
 
+func TestPCHighCanonicalNativeDataAndCodeInvalidation(t *testing.T) {
+	const va = uint64(0xffff800000001000)
+	const key = va & ((1 << 48) - 1)
+	m := &pcFetchRAM{data: make([]byte, 1<<16)}
+	cpu := &CPU{Flags: 2}
+	s := NewPCSystem(cpu, m, nil)
+	s.CR[0], s.CR[3], s.CR[4], s.EFER = 0x80000011, 0x1000, 1<<5, 1<<10
+	s.Segments[1].Flags |= 1 << 13
+	m.Write(0x1800, 8, 0x2067)
+	m.Write(0x2000, 8, 0x3067)
+	m.Write(0x3000, 8, 0x4067)
+	m.Write(0x4008, 8, 0x5067)
+	j, err := NewPCJIT(cpu, m.data, func(a uint64, n int) (uint64, bool) { return a, a < uint64(len(m.data)) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	j.NativeRefill(key)
+	context := j.NativeContext()
+	page, ok := context.Memory.Lookup(key >> 12)
+	if !ok || page.Data == nil || &page.Data[0] != &m.data[0x5000] {
+		t.Fatal("high-bank native refill")
+	}
+	proof := j.ProveCode([]engine.CodeRange{{Start: va, End: va + 1}}, j.CodeMutation())
+	if proof == nil || !proof.Valid() {
+		t.Fatal("kernel code proof")
+	}
+	j.InvalidateNativeRange(va, 4096)
+	if _, ok = context.Memory.Lookup(key >> 12); ok || proof.Valid() {
+		t.Fatal("INVLPG retained native data or code")
+	}
+}
+
 func TestPCJITCodeFetchUsesOneExecuteCheckedResolution(t *testing.T) {
 	memory := &pcFetchRAM{data: make([]byte, 1<<20)}
 	cpu := &CPU{Flags: 2}
@@ -6581,6 +6926,9 @@ func NewPCJIT(c *CPU, ram []byte, offset func(uint64, int) (uint64, bool)) (*PCJ
 		}
 		return off, w, nil
 	})
+	// The native data descriptor ABI uses 48-bit keys. Decode the checked
+	// key before asking the architectural MMU to authorize the access.
+	j.ram.NativeAddress = func(key uint64) uint64 { return uint64(int64(key<<16) >> 16) }
 	j.ram.ReadGuest = s.NativeRead
 	j.ram.WriteGuest = s.Write
 	j.ram.EnableOwnedMemory()
@@ -6608,6 +6956,7 @@ func NewPCJIT(c *CPU, ram []byte, offset func(uint64, int) (uint64, bool)) (*PCJ
 			return false
 		}
 		if s.CodeBits() == 64 {
+			b.MemoryAddress = systemmemory.X86KernelAddress
 			return lowerInstruction(b, ins, completed, true)
 		}
 		return lowerInstruction(b, ins, completed, false, s)
@@ -6918,7 +7267,7 @@ func (j *PCJIT) ProveCode(ranges []engine.CodeRange, mutation uint64) engine.Cod
 func (j *PCJIT) invalidateMappingSpace(space mappingSpace, address, size uint64) {
 	for key, identity := range j.mappings {
 		if key.cr3 == space.root && key.cr0&(1<<31)|key.cr4<<32 == space.paging && key.efer == space.features {
-			j.ram.InvalidateTaggedRange(identity, address, size)
+			j.ram.InvalidateTaggedRange(identity, address, address&((1<<48)-1), size)
 		}
 	}
 }
@@ -6952,7 +7301,7 @@ func (l lowerer) pcStackMask() emu.Value {
 	if l.pc == nil {
 		return l.b.Constant(^uint64(0))
 	}
-	if l.pc.CR[0]&1 == 0 || l.pc.CPU.Flags&(1<<17) != 0 {
+	if l.pc.CPU.Flags&(1<<17) != 0 {
 		return l.b.Constant(65535)
 	}
 	wide := l.and(l.b.Load(pcSegmentSlot+2*3+2), 1<<14)
@@ -7256,6 +7605,307 @@ func TestIOPermissionMapCoversEveryPortByte(t *testing.T) {
 	c.Flags &^= 1 << 17
 	if err := s.allowIO(0x27, 2); err != nil {
 		t.Fatal(err)
+	}
+}
+
+-- scalar_double.go --
+package x86
+
+import (
+	"encoding/binary"
+	"math"
+	"math/big"
+)
+
+// Round an exact finite result to binary64 under the MXCSR rounding control.
+func roundScalar64(value *big.Rat, mode uint32) (float64, uint32) {
+	f, exact := value.Float64()
+	if exact {
+		return f, 0
+	}
+	status := uint32(1 << 5)
+	var cmp int
+	if math.IsInf(f, 0) {
+		status |= 1 << 3
+		cmp = value.Sign()
+	} else {
+		cmp = new(big.Rat).SetFloat64(f).Cmp(value)
+	}
+	if mode == 3 {
+		if value.Sign() < 0 {
+			mode = 2
+		} else {
+			mode = 1
+		}
+	}
+	if mode == 1 && cmp > 0 {
+		f = math.Nextafter(f, math.Inf(-1))
+	}
+	if mode == 2 && cmp < 0 {
+		f = math.Nextafter(f, math.Inf(1))
+	}
+	if math.Float64bits(f)>>52&0x7ff == 0 {
+		status |= 1 << 4
+	}
+	return f, status
+}
+
+func scalar64Input(bits uint64, mxcsr uint32) (uint64, uint32) {
+	if bits<<1 == 0 || bits>>52&0x7ff != 0 {
+		return bits, 0
+	}
+	if mxcsr&(1<<6) != 0 {
+		return bits & (1 << 63), 0
+	}
+	return bits, 2
+}
+
+func scalar64Arithmetic(op uint8, left, right uint64, mxcsr uint32) (uint64, uint32) {
+	left, ls := scalar64Input(left, mxcsr)
+	right, rs := scalar64Input(right, mxcsr)
+	status := ls | rs
+	x, y := math.Float64frombits(left), math.Float64frombits(right)
+	if math.IsNaN(x) || math.IsNaN(y) {
+		const quiet = 1 << 51
+		if math.IsNaN(x) && left&quiet == 0 || math.IsNaN(y) && right&quiet == 0 {
+			status = 1
+		}
+		if math.IsNaN(x) {
+			return left | quiet, status
+		}
+		return right | quiet, status
+	}
+	var result float64
+	switch op {
+	case 0x58:
+		result = x + y
+	case 0x59:
+		result = x * y
+	case 0x5c:
+		result = x - y
+	}
+	if math.IsNaN(result) {
+		return 0xfff8000000000000, 1
+	}
+	if math.IsInf(x, 0) || math.IsInf(y, 0) {
+		return math.Float64bits(result), status
+	}
+	a, b := new(big.Rat).SetFloat64(x), new(big.Rat).SetFloat64(y)
+	switch op {
+	case 0x58:
+		a.Add(a, b)
+	case 0x59:
+		a.Mul(a, b)
+	case 0x5c:
+		a.Sub(a, b)
+	}
+	mode := mxcsr >> 13 & 3
+	if a.Sign() == 0 {
+		rightSign := math.Signbit(y)
+		if op == 0x5c {
+			rightSign = !rightSign
+		}
+		if mode == 1 && op != 0x59 && math.Signbit(x) != rightSign {
+			return 1 << 63, status
+		}
+		return math.Float64bits(result), status
+	}
+	rounded, flags := roundScalar64(a, mode)
+	bits := math.Float64bits(rounded)
+	if mxcsr&(1<<15) != 0 && bits<<1 != 0 && bits>>52&0x7ff == 0 {
+		bits &= 1 << 63
+		flags |= 0x30
+	}
+	return bits, status | flags
+}
+
+// COMISD signals invalid on any NaN. UCOMISD only signals on signaling NaNs.
+func scalar64Compare(op uint8, left, right uint64, mxcsr uint32) (uint64, uint32) {
+	left, ls := scalar64Input(left, mxcsr)
+	right, rs := scalar64Input(right, mxcsr)
+	x, y := math.Float64frombits(left), math.Float64frombits(right)
+	if math.IsNaN(x) || math.IsNaN(y) {
+		flags := uint32(0)
+		if op == 0x2f || math.IsNaN(x) && left&(1<<51) == 0 || math.IsNaN(y) && right&(1<<51) == 0 {
+			flags = 1
+		}
+		return CF | ZF | PF, flags
+	}
+	if x == y {
+		return ZF, ls | rs
+	}
+	if x < y {
+		return CF, ls | rs
+	}
+	return 0, ls | rs
+}
+
+func (c *CPU) executeScalar64(i Instruction) error {
+	if s := c.System; s != nil {
+		if s.CR[0]&4 != 0 || s.CR[4]&(1<<9) == 0 {
+			return &Exception{Vector: 6}
+		}
+		if s.CR[0]&8 != 0 {
+			return &Exception{Vector: 7}
+		}
+	}
+	var result uint64
+	var flags uint32
+	if i.CC == 0x2a { // CVTSI2SD reads a signed general register or memory operand.
+		value, err := c.read(i.Src, i.Width, i.Next)
+		if err != nil {
+			return err
+		}
+		f, status := roundScalar64(new(big.Rat).SetInt64(signed(value, i.Width)), c.MXCSR>>13&3)
+		result, flags = math.Float64bits(f), status
+	} else {
+		var value uint64
+		if i.Src.Kind == regOperand {
+			value = binary.LittleEndian.Uint64(c.XMM[i.Src.Reg][:])
+		} else {
+			var err error
+			value, err = c.Memory.Read(c.address(i.Src, i.Next), 8, false)
+			if err != nil {
+				return err
+			}
+		}
+		if i.CC == 0x2c { // CVTTSD2SI always truncates towards zero.
+			value, _ = scalar64Input(value, c.MXCSR)
+			f := math.Float64frombits(value)
+			truncated := math.Trunc(f)
+			limit := math.Ldexp(1, int(i.Width)*8-1)
+			if math.IsNaN(f) || truncated < -limit || truncated >= limit {
+				result, flags = uint64(1)<<(i.Width*8-1), 1
+			} else {
+				result = uint64(int64(truncated))
+				if f != truncated {
+					flags = 1 << 5
+				}
+			}
+		} else if i.CC == 0x2e || i.CC == 0x2f {
+			result, flags = scalar64Compare(i.CC, binary.LittleEndian.Uint64(c.XMM[i.Dst.Reg][:]), value, c.MXCSR)
+		} else {
+			result, flags = scalar64Arithmetic(i.CC, binary.LittleEndian.Uint64(c.XMM[i.Dst.Reg][:]), value, c.MXCSR)
+		}
+	}
+	c.MXCSR |= flags
+	if flags&^(c.MXCSR>>7) != 0 {
+		if c.System != nil && c.System.CR[4]&(1<<10) == 0 {
+			return &Exception{Vector: 6}
+		}
+		return &Exception{Vector: 19}
+	}
+	if i.CC == 0x2e || i.CC == 0x2f {
+		c.Flags = c.Flags&^(CF|ZF|PF|SF|OF|AF) | result
+		return nil
+	}
+	if i.CC == 0x2c {
+		return c.write(i.Dst, i.Width, i.Next, result)
+	}
+	binary.LittleEndian.PutUint64(c.XMM[i.Dst.Reg][:], result)
+	return nil
+}
+
+-- scalar_double_test.go --
+package x86
+
+import (
+	"encoding/binary"
+	"math"
+	"testing"
+)
+
+func TestScalarDoubleTimeCalculation(t *testing.T) {
+	m := newSystemRAM()
+	c := &CPU{PC: 0x1000, Memory: m, MXCSR: 0x1f80}
+	copy(m.data[0x1000:], []byte{0xf2, 0x48, 0x0f, 0x2a, 0x45, 0xb8, 0xf2, 0x0f, 0x59, 0xc1, 0xf2, 0x0f, 0x58, 0xc1, 0xf2, 0x0f, 0x5c, 0xc1})
+	c.R[RBP] = 0x2000
+	m.Write(0x1fb8, 8, ^uint64(2))
+	binary.LittleEndian.PutUint64(c.XMM[1][:], math.Float64bits(0.5))
+	c.XMM[0][15] = 0xa5
+	for _, want := range []float64{-3, -1.5, -1, -1.5} {
+		if err := c.Step(); err != nil {
+			t.Fatal(err)
+		}
+		got := math.Float64frombits(binary.LittleEndian.Uint64(c.XMM[0][:]))
+		if got != want || c.XMM[0][15] != 0xa5 {
+			t.Fatalf("result %g want %g, upper lane %x", got, want, c.XMM[0][8:])
+		}
+	}
+	copy(m.data[c.PC:], []byte{0xf2, 0x48, 0x0f, 0x2c, 0xf8})
+	if err := c.Step(); err != nil || c.R[RDI] != ^uint64(0) || c.MXCSR&32 == 0 {
+		t.Fatal("CVTTSD2SI", c.R[RDI], c.MXCSR, err)
+	}
+	c.R[RAX] = 1<<53 | 1
+	c.MXCSR = 0x5f80 // round up, exceptions masked
+	err := c.executeScalar64(Instruction{CC: 0x2a, Src: Operand{Kind: regOperand, Reg: RAX}, Dst: Operand{Kind: regOperand, Reg: 0}, Width: 8})
+	if err != nil || binary.LittleEndian.Uint64(c.XMM[0][:]) != math.Float64bits(9007199254740994) || c.MXCSR&32 == 0 {
+		t.Fatal("rounded conversion", c.XMM[0], c.MXCSR, err)
+	}
+}
+
+func TestScalarDoubleOrderedAndUnorderedCompare(t *testing.T) {
+	m := newSystemRAM()
+	c := &CPU{PC: 0x1000, Memory: m, MXCSR: 0x1f80, Flags: 0xad7}
+	copy(m.data[0x1000:], []byte{0x66, 0x0f, 0x2e, 0xc1, 0x66, 0x0f, 0x2f, 0xc1})
+	binary.LittleEndian.PutUint64(c.XMM[1][:], math.Float64bits(math.NaN()))
+	for _, want := range []uint32{0, 1} {
+		if err := c.Step(); err != nil {
+			t.Fatal(err)
+		}
+		if c.Flags&(CF|ZF|PF|SF|OF|AF) != CF|ZF|PF || c.MXCSR&1 != want {
+			t.Fatal("unordered comparison", c.Flags, c.MXCSR)
+		}
+	}
+}
+
+func TestPackedSignedDwordComparison(t *testing.T) {
+	m := newSystemRAM()
+	c := &CPU{PC: 0x1000, Memory: m}
+	copy(m.data[0x1000:], []byte{0x66, 0x0f, 0x66, 0xc8})
+	for i, v := range []int32{-1, 0, 1, -2147483648} {
+		binary.LittleEndian.PutUint32(c.XMM[0][4*i:], uint32(v))
+	}
+	if err := c.Step(); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []uint32{0xffffffff, 0, 0, 0xffffffff} {
+		if got := binary.LittleEndian.Uint32(c.XMM[1][4*i:]); got != want {
+			t.Fatalf("lane %d: %x want %x", i, got, want)
+		}
+	}
+}
+
+func TestFXSave64PreservesX87AcrossTaskSwitch(t *testing.T) {
+	m := newSystemRAM()
+	c := &CPU{PC: 0x1000, Memory: m, FPControl: 0x37f, MXCSR: 0x1f80}
+	c.fpPush(Extended{Significand: 1<<63 | 17, SignExponent: 0x4000})
+	c.fpPush(Extended{Significand: 1<<63 | 3, SignExponent: 0xbffe})
+	c.FPIP, c.FPDP, c.FPOpcode = 0x123456781000, 0x123456782000, 0x2a1
+	c.XMM[15][9] = 0xc7
+	c.R[RDI] = 0x2000
+	copy(m.data[0x1000:], []byte{0x48, 0x0f, 0xae, 0x07, 0xdb, 0xe3, 0x48, 0x0f, 0xae, 0x0f})
+	m.data[0x2000+464] = 0xa9
+	want := c.FP
+	if err := c.Step(); err != nil {
+		t.Fatal(err)
+	}
+	if m.data[0x2000+464] != 0xa9 {
+		t.Fatal("FXSAVE overwrote the software-owned tail")
+	}
+	slot, _ := m.Read(0x2020, 8, false)
+	if slot != want[6].Significand || m.data[0x2004] != 0xc0 {
+		t.Fatal("logical ST0/physical tag", slot, m.data[0x2004])
+	}
+	if err := c.Step(); err != nil {
+		t.Fatal(err)
+	}
+	c.XMM[15] = [16]byte{}
+	if err := c.Step(); err != nil {
+		t.Fatal(err)
+	}
+	if c.FP != want || c.fpTop() != 6 || c.FPTag != 0xc0 || c.FPIP != 0x123456781000 || c.FPDP != 0x123456782000 || c.FPOpcode != 0x2a1 || c.XMM[15][9] != 0xc7 {
+		t.Fatal("FXRSTOR64 lost task state")
 	}
 }
 
@@ -7862,6 +8512,8 @@ type System struct {
 	Halted                             bool
 	TSC                                uint64
 	ExternalClock                      bool // machine owns TSC; retirement does not advance it
+	tscClock                           func() uint64
+	lastClockTicks                     uint64
 	TSCWrites                          uint64
 	TSCAdjust                          uint64
 	TSCCrystalHz                       uint32
@@ -7871,7 +8523,9 @@ type System struct {
 	CPUID                              func(uint32, uint32) (uint32, uint32, uint32, uint32)
 	tlb                                map[uint64]pageEntry
 	lastLegacy                         pageEntry
+	i386TLB                            *[8][4]uint64
 	mappingRefs                        map[mappingKey]pageTableRefs
+	largeMappings                      map[largeMapping]int
 	tableUsers                         map[uint64]map[mappingKey]struct{}
 	supervisor                         bool
 }
@@ -7921,20 +8575,29 @@ func (s *System) invalidatePage(address uint64) {
 	shift := uint8(12)
 	// The addressed 4 KiB slice need not itself be cached. Any surviving slice
 	// proves the architectural large-page extent which INVLPG must invalidate.
-	for key, refs := range s.mappingRefs {
-		if key.space == space && refs.shift > shift && key.page>>(refs.shift-12) == address>>refs.shift {
-			shift = refs.shift
+	page := mappingKey{space, address >> 12}
+	if len(s.largeMappings) != 0 {
+		for _, candidate := range [...]uint8{30, 22, 21} {
+			if s.largeMappings[largeKey(page, candidate)] != 0 {
+				shift = candidate
+				break
+			}
 		}
 	}
 	base, size := address&^(uint64(1)<<shift-1), uint64(1)<<shift
-	for page := range s.tlb {
-		if page >= base>>12 && page-(base>>12) < size>>12 {
-			delete(s.tlb, page)
+	if shift == 12 {
+		delete(s.tlb, page.page)
+		s.forgetMappingRefs(page)
+	} else {
+		for n := range s.tlb {
+			if n >= base>>12 && n-(base>>12) < size>>12 {
+				delete(s.tlb, n)
+			}
 		}
-	}
-	for key := range s.mappingRefs {
-		if key.space == space && key.page >= base>>12 && key.page-(base>>12) < size>>12 {
-			s.forgetMappingRefs(key)
+		for key := range s.mappingRefs {
+			if key.space == space && key.page >= base>>12 && key.page-(base>>12) < size>>12 {
+				s.forgetMappingRefs(key)
+			}
 		}
 	}
 	if memory, ok := s.Physical.(interface{ InvalidateNativeRange(uint64, uint64) }); ok {
@@ -7987,8 +8650,12 @@ func (s *System) translate(address uint64, write, execute bool) (uint64, error) 
 	if s.CR[0]&(1<<31) == 0 {
 		return address, nil
 	}
-	if s.MultiMode && s.EFER&(1<<10) == 0 {
-		return s.translateLegacy(address, write, execute)
+	legacyPAE := s.MultiMode && s.EFER&(1<<10) == 0
+	if legacyPAE {
+		address = uint64(uint32(address))
+		if s.CR[4]&(1<<5) == 0 {
+			return s.translateLegacy(address, write, execute)
+		}
 	}
 	// Long mode requires canonical linear addresses even before permission checks.
 	if s.EFER&(1<<10) != 0 && uint64(int64(address<<16)>>16) != address {
@@ -7997,12 +8664,18 @@ func (s *System) translate(address uint64, write, execute bool) (uint64, error) 
 	key := address >> 12
 	e, ok := s.tlb[key]
 	if !ok {
-		if s.CR[4]&(1<<5) == 0 || s.EFER&(1<<10) == 0 {
+		if s.CR[4]&(1<<5) == 0 || !legacyPAE && s.EFER&(1<<10) == 0 {
 			return 0, fmt.Errorf("unsupported paging mode cr0=%#x cr4=%#x efer=%#x", s.CR[0], s.CR[4], s.EFER)
 		}
 		base := s.CR[3] & 0x000ffffffffff000
+		top := 3
+		if legacyPAE {
+			// In 32-bit PAE, CR3 names four PDPTEs on a 32-byte boundary.
+			base = s.CR[3] & 0xffffffe0
+			top = 2
+		}
 		e.writable, e.user = true, true
-		for level := 3; level >= 0; level-- {
+		for level := top; level >= 0; level-- {
 			pteAddress := base + ((address>>uint(12+9*level))&511)*8
 			if memory, ok := s.Physical.(interface{ MarkPageTable(uint64) }); ok {
 				memory.MarkPageTable(pteAddress)
@@ -8014,6 +8687,12 @@ func (s *System) translate(address uint64, write, execute bool) (uint64, error) 
 			}
 			if pte&1 == 0 {
 				return 0, s.Fault(address, write, execute, false)
+			}
+			if legacyPAE && level == 2 {
+				// PDPTEs select a directory. They have neither R/W nor U/S
+				// nor the accessed bit used by the following two levels.
+				base = pte & 0x000ffffffffff000
+				continue
 			}
 			e.writable = e.writable && pte&2 != 0
 			e.user = e.user && pte&4 != 0
@@ -8172,7 +8851,7 @@ func (s *System) descriptor(sel uint16) (Segment, error) {
 	if v&(1<<55) != 0 {
 		d.Limit = d.Limit<<12 | 4095
 	}
-	if d.Flags&0x10 == 0 && !s.legacy() {
+	if d.Flags&0x10 == 0 && (!s.MultiMode || s.EFER&(1<<10) != 0) {
 		hi, e := s.Read(table.Base+off+8, 8, false)
 		if e != nil {
 			return d, e
@@ -8274,7 +8953,9 @@ func (s *System) Interrupt(vector uint8, code uint32, hasCode bool) error {
 	s.InterruptCounts[vector]++
 	s.InterruptTrace[s.InterruptSequence%8] = [4]uint64{s.Segments[1].Base + s.CPU.PC, uint64(vector), uint64(code), s.CR[0]}
 	s.InterruptSequence++
-	if s.legacy() {
+	// IA-32e uses 16-byte interrupt gates and 64-bit TSS stacks even
+	// when the interrupted application executes compatibility-mode code.
+	if s.MultiMode && s.EFER&(1<<10) == 0 {
 		return s.legacyInterrupt(vector, code, hasCode)
 	}
 	old := s.supervisor
@@ -8410,6 +9091,25 @@ func (s *System) cpuid(leaf, sub uint32) (a, b, c, d uint32) {
 	}
 	return
 }
+
+// SetTSCClock selects a machine-supplied oscillator. Elapsed ticks advance
+// the architectural counter across idle periods and instruction-rate changes.
+func (s *System) SetTSCClock(now func() uint64) {
+	s.sampleTSC()
+	s.tscClock = now
+	s.ExternalClock = now != nil
+	if now != nil {
+		s.lastClockTicks = now()
+	}
+}
+func (s *System) sampleTSC() uint64 {
+	if s.tscClock != nil {
+		ticks := s.tscClock()
+		s.TSC += ticks - s.lastClockTicks
+		s.lastClockTicks = ticks
+	}
+	return s.TSC
+}
 func (s *System) readMSR(n uint32) (uint64, error) {
 	switch n {
 	case 0xc0000080:
@@ -8429,13 +9129,16 @@ func (s *System) readMSR(n uint32) (uint64, error) {
 	case 0xc0000102:
 		return s.KernelGSBase, nil
 	case 0x10:
-		return s.TSC, nil
+		return s.sampleTSC(), nil
 	case 0x3b:
 		if !s.InvariantTSC {
 			return 0, gp()
 		}
 		return s.TSCAdjust, nil
 	case 0x1b:
+		if base, ok := s.MSR[n]; ok {
+			return base, nil
+		}
 		return 0xfee00000 | 256, nil
 	case 0xfe, 0x17:
 		return 0, nil
@@ -8471,6 +9174,7 @@ func (s *System) writeMSR(n uint32, v uint64) error {
 	case 0xc0000102:
 		s.KernelGSBase = v
 	case 0x10:
+		s.sampleTSC()
 		s.TSCWrites++
 		if s.InvariantTSC {
 			s.TSCAdjust += v - s.TSC
@@ -8480,6 +9184,7 @@ func (s *System) writeMSR(n uint32, v uint64) error {
 		if !s.InvariantTSC {
 			return gp()
 		}
+		s.sampleTSC()
 		s.TSCWrites++
 		s.TSC += v - s.TSCAdjust
 		s.TSCAdjust = v
@@ -8567,7 +9272,7 @@ func (s *System) NativeMapping(address uint64, execute bool) (uint64, bool, erro
 		return p, true, nil
 	}
 	entry := s.tlb[address>>12]
-	if s.MultiMode && s.EFER&(1<<10) == 0 {
+	if s.MultiMode && s.EFER&(1<<10) == 0 && s.CR[4]&(1<<5) == 0 {
 		entry = s.lastLegacy
 	}
 	user := s.CPL == 3
@@ -8724,6 +9429,72 @@ func TestSystemPagingPermissionsAndAtomicCrossPageWrite(t *testing.T) {
 	_, e = s.Read(0x8000, 1, true)
 	if !errors.As(e, &fault) || fault.Code != 21 {
 		t.Fatalf("NX fault %v", e)
+	}
+}
+func TestCompatibilityUserPageFaultUsesLongIDTAndTSS(t *testing.T) {
+	m := newSystemRAM()
+	c := &CPU{PC: 0x5000, Flags: 0x202}
+	s := NewPCSystem(c, m, nil)
+	s.CR[0], s.EFER, s.CPL = 1, 1<<10, 3
+	s.GDTR = Table{Base: 0x1000, Limit: 39}
+	s.IDTR = Table{Base: 0x2000, Limit: 4095}
+	s.TR = Segment{Base: 0x3000, Limit: 103}
+	s.Segments[1] = Segment{Selector: 0x1b, Limit: 0xffffffff, Flags: 0xcffa}
+	s.Segments[2] = Segment{Selector: 0x23, Limit: 0xffffffff, Flags: 0xcff2}
+	c.R[RSP] = 0x7000
+	for a, v := range map[uint64]uint64{0x1008: 0x00af9a000000ffff, 0x1018: 0x00cffa000000ffff, 0x1020: 0x00cff2000000ffff, 0x3004: 0x9000, 0x20e0: 0x00008e0000084000} {
+		m.Write(a, 8, v)
+	}
+	if err := s.Interrupt(14, 7, true); err != nil {
+		t.Fatal(err)
+	}
+	code, _ := m.Read(c.R[RSP], 8, false)
+	if c.PC != 0x4000 || c.R[RSP] != 0x8fd0 || code != 7 || s.CodeBits() != 64 || s.CPL != 0 {
+		t.Fatalf("compatibility fault entry pc=%x sp=%x code=%x mode=%d", c.PC, c.R[RSP], code, s.CodeBits())
+	}
+	c.R[RSP] += 8
+	if err := c.Execute(Instruction{Op: "iret", Width: 8}); err != nil {
+		t.Fatal(err)
+	}
+	if c.PC != 0x5000 || s.CodeBits() != 32 || s.CPL != 3 || c.R[RSP] != 0x7000 || s.Segments[2].Limit != 0xffffffff {
+		t.Fatal("compatibility IRET", c.PC, s.Segments[2], c.R[RSP])
+	}
+}
+func TestSystemCallRoundTripThroughLongModeKernel(t *testing.T) {
+	c := &CPU{PC: 0x401000, Flags: 0x202}
+	s := NewPCSystem(c, newSystemRAM(), nil)
+	s.CR[0], s.EFER, s.CPL = 1, 0x501, 3
+	s.STAR, s.LSTAR, s.SFMASK = 0x40003000000000, 0xffffffff80001000, 0x200
+	s.Segments[1] = Segment{Selector: 0x53, Flags: 0xaffb}
+	if err := c.Execute(Instruction{Op: "syscall", Next: c.PC + 2}); err != nil {
+		t.Fatal(err)
+	}
+	if c.R[RCX] != 0x401002 || c.R[11] != 0x202 || c.PC != s.LSTAR || c.Flags != 2 || s.CPL != 0 || s.Segments[1].Selector != 0x30 || s.Segments[2].Selector != 0x38 {
+		t.Fatal("system call entry", c.PC, c.Flags, s.Segments)
+	}
+	if err := c.Execute(Instruction{Op: "sysret", Width: 8}); err != nil {
+		t.Fatal(err)
+	}
+	if c.PC != 0x401002 || c.Flags != 0x202 || s.CPL != 3 || s.CodeBits() != 64 || s.Segments[1].Selector != 0x53 || s.Segments[2].Selector != 0x4b {
+		t.Fatal("64-bit return", c.PC, c.Flags, s.Segments)
+	}
+}
+func TestTSCClockTracksElapsedTimeAcrossGuestWrite(t *testing.T) {
+	c := &CPU{}
+	s := NewSystem(c, newSystemRAM(), nil)
+	ticks := uint64(200)
+	s.SetTSCClock(func() uint64 { return ticks })
+	ticks += 100
+	if err := c.Execute(Instruction{Op: "rdtsc"}); err != nil || c.R[RAX] != 100 {
+		t.Fatal("rdtsc", c.R[RAX], err)
+	}
+	ticks += 40
+	if err := s.writeMSR(0x10, 500); err != nil {
+		t.Fatal(err)
+	}
+	ticks += 25
+	if got, err := s.readMSR(0x10); err != nil || got != 525 {
+		t.Fatal("MSR TSC", got, err)
 	}
 }
 func TestSystemInterruptStackAndIRETRoundTrip(t *testing.T) {
@@ -9016,6 +9787,31 @@ func (d *decoder) vectorDecode(i *Instruction, op byte, operand16 bool) {
 		return
 	}
 	second := d.second
+	if operand16 && d.repeat == 0 && second == 0x66 {
+		rm, r, _ := d.modrm(8)
+		i.Op, i.CC, i.Width, i.Src, i.Dst = "vector", second, 16, rm, r
+		return
+	}
+	if operand16 && d.repeat == 0 && (second == 0x2e || second == 0x2f) {
+		rm, r, _ := d.modrm(8)
+		i.Op, i.CC, i.Src, i.Dst = "scalar64", second, rm, r
+		return
+	}
+	if d.repeat == 0xf2 {
+		switch second {
+		case 0x2a, 0x2c, 0x58, 0x59, 0x5c:
+			rm, r, _ := d.modrm(8)
+			i.Op, i.CC, i.Src, i.Dst = "scalar64", second, rm, r
+			if second == 0x2a || second == 0x2c {
+				i.Width = 4
+				if d.rex&8 != 0 {
+					i.Width = 8
+				}
+			}
+			return
+		}
+	}
+
 	if (second == 0x12 || second == 0x13 || second == 0x16 || second == 0x17) && d.repeat == 0 {
 		rm, r, _ := d.modrm(8)
 		if (second&1 != 0 || operand16) && rm.Kind != memOperand {
@@ -9077,7 +9873,81 @@ func (d *decoder) vectorDecode(i *Instruction, op byte, operand16 bool) {
 		}
 	}
 }
+
+// FXSAVE orders the 80-bit registers by logical stack position but stores the
+// abridged tag word in physical register order, independent of TOP.
+func (c *CPU) saveFX(data *[512]byte, wide bool) {
+	binary.LittleEndian.PutUint16(data[:], c.FPControl)
+	binary.LittleEndian.PutUint16(data[2:], c.FPStatus)
+	data[4] = c.FPTag
+	binary.LittleEndian.PutUint16(data[6:], c.FPOpcode&0x7ff)
+	if wide {
+		binary.LittleEndian.PutUint64(data[8:], c.FPIP)
+		binary.LittleEndian.PutUint64(data[16:], c.FPDP)
+	} else {
+		binary.LittleEndian.PutUint32(data[8:], uint32(c.FPIP))
+		binary.LittleEndian.PutUint16(data[12:], c.FPCS)
+		binary.LittleEndian.PutUint32(data[16:], uint32(c.FPDP))
+		binary.LittleEndian.PutUint16(data[20:], c.FPDS)
+	}
+	binary.LittleEndian.PutUint32(data[24:], c.MXCSR)
+	binary.LittleEndian.PutUint32(data[28:], 0xffff)
+	for j := range c.FP {
+		reg := c.FP[(c.fpTop()+j)&7]
+		slot := data[32+j*16:]
+		binary.LittleEndian.PutUint64(slot, reg.Significand)
+		binary.LittleEndian.PutUint16(slot[8:], reg.SignExponent)
+	}
+	for j := 0; j < c.fxXMMCount(); j++ {
+		copy(data[160+j*16:], c.XMM[j][:])
+	}
+}
+func (c *CPU) fxXMMCount() int {
+	if c.System != nil && c.System.CodeBits() != 64 {
+		return 8
+	}
+	return 16
+}
+func (c *CPU) restoreFX(data *[512]byte, wide bool) error {
+	mxcsr := binary.LittleEndian.Uint32(data[24:])
+	if mxcsr&^0xffff != 0 {
+		return gp()
+	}
+	c.FPControl = binary.LittleEndian.Uint16(data[:])
+	c.FPStatus = binary.LittleEndian.Uint16(data[2:])
+	c.FPTag = data[4]
+	c.FPOpcode = binary.LittleEndian.Uint16(data[6:]) & 0x7ff
+	if wide {
+		c.FPIP = binary.LittleEndian.Uint64(data[8:])
+		c.FPDP = binary.LittleEndian.Uint64(data[16:])
+		c.FPCS, c.FPDS = 0, 0
+	} else {
+		c.FPIP = uint64(binary.LittleEndian.Uint32(data[8:]))
+		c.FPCS = binary.LittleEndian.Uint16(data[12:])
+		c.FPDP = uint64(binary.LittleEndian.Uint32(data[16:]))
+		c.FPDS = binary.LittleEndian.Uint16(data[20:])
+	}
+	c.MXCSR = mxcsr
+	for j := range c.FP {
+		slot := data[32+j*16:]
+		c.FP[(c.fpTop()+j)&7] = Extended{Significand: binary.LittleEndian.Uint64(slot), SignExponent: binary.LittleEndian.Uint16(slot[8:])}
+	}
+	for j := 0; j < c.fxXMMCount(); j++ {
+		copy(c.XMM[j][:], data[160+j*16:])
+	}
+	return nil
+}
 func (c *CPU) vectorExecute(i Instruction) (bool, error) {
+	if c.System != nil && c.System.CR[0]&8 != 0 {
+		switch i.Op {
+		case "vector", "shufpd", "movhalf":
+			return true, &Exception{Vector: 7}
+		case "fx":
+			if i.CC <= 3 {
+				return true, &Exception{Vector: 7}
+			}
+		}
+	}
 	if i.Op == "x87" || i.Op == "fninit" || i.Op == "fnstswax" || i.Op == "fnstsw" || i.Op == "fnstcw" || i.Op == "fldcw" {
 		if c.System != nil && c.System.CR[0]&12 != 0 {
 			return true, &Exception{Vector: 7}
@@ -9094,6 +9964,8 @@ func (c *CPU) vectorExecute(i Instruction) (bool, error) {
 	var e error
 	next := i.Next
 	switch i.Op {
+	case "scalar64":
+		e = c.executeScalar64(i)
 	case "fwait":
 		// Execution is synchronous, so only pending exceptions need checking.
 		// Unlike other x87 operations, WAIT requires both CR0.MP and TS for #NM.
@@ -9129,15 +10001,9 @@ func (c *CPU) vectorExecute(i Instruction) (bool, error) {
 				return true, gp()
 			}
 			var data [512]byte
-			binary.LittleEndian.PutUint16(data[:], c.FPControl)
-			binary.LittleEndian.PutUint16(data[2:], c.FPStatus)
-			data[4] = c.FPTag
-			binary.LittleEndian.PutUint32(data[24:], c.MXCSR)
-			binary.LittleEndian.PutUint32(data[28:], 0xffff)
-			for j := range c.XMM {
-				copy(data[160+j*16:], c.XMM[j][:])
-			}
-			for j := 0; j < 512; j += 8 {
+			c.saveFX(&data, i.Width == 8)
+			// Bytes 464..511 belong to software and survive a hardware save.
+			for j := 0; j < 160+16*c.fxXMMCount(); j += 8 {
 				e = c.Memory.Write(address+uint64(j), 8, binary.LittleEndian.Uint64(data[j:]))
 				if e != nil {
 					break
@@ -9148,7 +10014,7 @@ func (c *CPU) vectorExecute(i Instruction) (bool, error) {
 				return true, gp()
 			}
 			var data [512]byte
-			for j := 0; j < 512; j += 8 {
+			for j := 0; j < 160+16*c.fxXMMCount(); j += 8 {
 				var v uint64
 				v, e = c.Memory.Read(address+uint64(j), 8, false)
 				if e != nil {
@@ -9157,13 +10023,7 @@ func (c *CPU) vectorExecute(i Instruction) (bool, error) {
 				binary.LittleEndian.PutUint64(data[j:], v)
 			}
 			if e == nil {
-				c.FPControl = binary.LittleEndian.Uint16(data[:])
-				c.FPStatus = binary.LittleEndian.Uint16(data[2:])
-				c.FPTag = data[4]
-				c.MXCSR = binary.LittleEndian.Uint32(data[24:])
-				for j := range c.XMM {
-					copy(c.XMM[j][:], data[160+j*16:])
-				}
+				e = c.restoreFX(&data, i.Width == 8)
 			}
 		case 2:
 			v, err := c.Memory.Read(address, 4, false)
@@ -9339,6 +10199,16 @@ func (c *CPU) vectorExecute(i Instruction) (bool, error) {
 		case 0x57, 0xef:
 			for j := range v {
 				v[j] = a[j] ^ b[j]
+			}
+		case 0x66: // PCMPGTD compares four signed 32-bit lanes independently.
+			for j := 0; j < len(v); j += 4 {
+				left := int32(binary.LittleEndian.Uint32(a[j:]))
+				right := int32(binary.LittleEndian.Uint32(b[j:]))
+				var mask uint32
+				if left > right {
+					mask = ^uint32(0)
+				}
+				binary.LittleEndian.PutUint32(v[j:], mask)
 			}
 		case 0x74, 0x75, 0x76:
 			width := 1 << uint(i.CC-0x74)

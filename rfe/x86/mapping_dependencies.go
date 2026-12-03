@@ -14,6 +14,17 @@ func (s *System) mappingSpace() mappingSpace {
 	return mappingSpace{s.CR[3], s.CR[0]&(1<<31) | s.CR[4]<<32, s.EFER}
 }
 
+// Multiple 4 KiB cache entries may share an architectural large page.
+type largeMapping struct {
+	space mappingSpace
+	base  uint64
+	shift uint8
+}
+
+func largeKey(k mappingKey, shift uint8) largeMapping {
+	return largeMapping{k.space, k.page >> (shift - 12), shift}
+}
+
 type pageTableRefs struct {
 	shift uint8
 	words [8]uint64
@@ -50,6 +61,14 @@ func (s *System) forgetMappingRefs(page mappingKey) {
 			delete(s.tableUsers, word)
 		}
 	}
+	if refs.shift > 12 {
+		key := largeKey(page, refs.shift)
+		if s.largeMappings[key] <= 1 {
+			delete(s.largeMappings, key)
+		} else {
+			s.largeMappings[key]--
+		}
+	}
 	delete(s.mappingRefs, page)
 }
 func (s *System) cacheMapping(page uint64, e pageEntry) {
@@ -63,6 +82,12 @@ func (s *System) cacheMapping(page uint64, e pageEntry) {
 		s.mappingRefs = make(map[mappingKey]pageTableRefs)
 		s.tableUsers = make(map[uint64]map[mappingKey]struct{})
 	}
+	if e.refs.shift > 12 {
+		if s.largeMappings == nil {
+			s.largeMappings = make(map[largeMapping]int)
+		}
+		s.largeMappings[largeKey(key, e.refs.shift)]++
+	}
 	s.mappingRefs[key] = e.refs
 	for i := uint8(0); i < e.refs.n; i++ {
 		word := e.refs.words[i]
@@ -75,7 +100,15 @@ func (s *System) cacheMapping(page uint64, e pageEntry) {
 	}
 	s.tlb[page] = e
 }
-func (s *System) clearTranslations() { clear(s.tlb); clear(s.mappingRefs); clear(s.tableUsers) }
+func (s *System) clearTranslations() {
+	if s.i386TLB != nil {
+		*s.i386TLB = [8][4]uint64{}
+	}
+	clear(s.tlb)
+	clear(s.mappingRefs)
+	clear(s.tableUsers)
+	clear(s.largeMappings)
+}
 
 // InvalidatePageTableWrite returns only translations which actually consumed
 // an overlapping PDE/PTE word. The caller revokes the same native mappings.

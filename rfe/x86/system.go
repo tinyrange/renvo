@@ -60,6 +60,8 @@ type System struct {
 	Halted                             bool
 	TSC                                uint64
 	ExternalClock                      bool // machine owns TSC; retirement does not advance it
+	tscClock                           func() uint64
+	lastClockTicks                     uint64
 	TSCWrites                          uint64
 	TSCAdjust                          uint64
 	TSCCrystalHz                       uint32
@@ -69,7 +71,9 @@ type System struct {
 	CPUID                              func(uint32, uint32) (uint32, uint32, uint32, uint32)
 	tlb                                map[uint64]pageEntry
 	lastLegacy                         pageEntry
+	i386TLB                            *[8][4]uint64
 	mappingRefs                        map[mappingKey]pageTableRefs
+	largeMappings                      map[largeMapping]int
 	tableUsers                         map[uint64]map[mappingKey]struct{}
 	supervisor                         bool
 }
@@ -119,20 +123,29 @@ func (s *System) invalidatePage(address uint64) {
 	shift := uint8(12)
 	// The addressed 4 KiB slice need not itself be cached. Any surviving slice
 	// proves the architectural large-page extent which INVLPG must invalidate.
-	for key, refs := range s.mappingRefs {
-		if key.space == space && refs.shift > shift && key.page>>(refs.shift-12) == address>>refs.shift {
-			shift = refs.shift
+	page := mappingKey{space, address >> 12}
+	if len(s.largeMappings) != 0 {
+		for _, candidate := range [...]uint8{30, 22, 21} {
+			if s.largeMappings[largeKey(page, candidate)] != 0 {
+				shift = candidate
+				break
+			}
 		}
 	}
 	base, size := address&^(uint64(1)<<shift-1), uint64(1)<<shift
-	for page := range s.tlb {
-		if page >= base>>12 && page-(base>>12) < size>>12 {
-			delete(s.tlb, page)
+	if shift == 12 {
+		delete(s.tlb, page.page)
+		s.forgetMappingRefs(page)
+	} else {
+		for n := range s.tlb {
+			if n >= base>>12 && n-(base>>12) < size>>12 {
+				delete(s.tlb, n)
+			}
 		}
-	}
-	for key := range s.mappingRefs {
-		if key.space == space && key.page >= base>>12 && key.page-(base>>12) < size>>12 {
-			s.forgetMappingRefs(key)
+		for key := range s.mappingRefs {
+			if key.space == space && key.page >= base>>12 && key.page-(base>>12) < size>>12 {
+				s.forgetMappingRefs(key)
+			}
 		}
 	}
 	if memory, ok := s.Physical.(interface{ InvalidateNativeRange(uint64, uint64) }); ok {
@@ -185,8 +198,12 @@ func (s *System) translate(address uint64, write, execute bool) (uint64, error) 
 	if s.CR[0]&(1<<31) == 0 {
 		return address, nil
 	}
-	if s.MultiMode && s.EFER&(1<<10) == 0 {
-		return s.translateLegacy(address, write, execute)
+	legacyPAE := s.MultiMode && s.EFER&(1<<10) == 0
+	if legacyPAE {
+		address = uint64(uint32(address))
+		if s.CR[4]&(1<<5) == 0 {
+			return s.translateLegacy(address, write, execute)
+		}
 	}
 	// Long mode requires canonical linear addresses even before permission checks.
 	if s.EFER&(1<<10) != 0 && uint64(int64(address<<16)>>16) != address {
@@ -195,12 +212,18 @@ func (s *System) translate(address uint64, write, execute bool) (uint64, error) 
 	key := address >> 12
 	e, ok := s.tlb[key]
 	if !ok {
-		if s.CR[4]&(1<<5) == 0 || s.EFER&(1<<10) == 0 {
+		if s.CR[4]&(1<<5) == 0 || !legacyPAE && s.EFER&(1<<10) == 0 {
 			return 0, fmt.Errorf("unsupported paging mode cr0=%#x cr4=%#x efer=%#x", s.CR[0], s.CR[4], s.EFER)
 		}
 		base := s.CR[3] & 0x000ffffffffff000
+		top := 3
+		if legacyPAE {
+			// In 32-bit PAE, CR3 names four PDPTEs on a 32-byte boundary.
+			base = s.CR[3] & 0xffffffe0
+			top = 2
+		}
 		e.writable, e.user = true, true
-		for level := 3; level >= 0; level-- {
+		for level := top; level >= 0; level-- {
 			pteAddress := base + ((address>>uint(12+9*level))&511)*8
 			if memory, ok := s.Physical.(interface{ MarkPageTable(uint64) }); ok {
 				memory.MarkPageTable(pteAddress)
@@ -212,6 +235,12 @@ func (s *System) translate(address uint64, write, execute bool) (uint64, error) 
 			}
 			if pte&1 == 0 {
 				return 0, s.Fault(address, write, execute, false)
+			}
+			if legacyPAE && level == 2 {
+				// PDPTEs select a directory. They have neither R/W nor U/S
+				// nor the accessed bit used by the following two levels.
+				base = pte & 0x000ffffffffff000
+				continue
 			}
 			e.writable = e.writable && pte&2 != 0
 			e.user = e.user && pte&4 != 0
@@ -370,7 +399,7 @@ func (s *System) descriptor(sel uint16) (Segment, error) {
 	if v&(1<<55) != 0 {
 		d.Limit = d.Limit<<12 | 4095
 	}
-	if d.Flags&0x10 == 0 && !s.legacy() {
+	if d.Flags&0x10 == 0 && (!s.MultiMode || s.EFER&(1<<10) != 0) {
 		hi, e := s.Read(table.Base+off+8, 8, false)
 		if e != nil {
 			return d, e
@@ -472,7 +501,9 @@ func (s *System) Interrupt(vector uint8, code uint32, hasCode bool) error {
 	s.InterruptCounts[vector]++
 	s.InterruptTrace[s.InterruptSequence%8] = [4]uint64{s.Segments[1].Base + s.CPU.PC, uint64(vector), uint64(code), s.CR[0]}
 	s.InterruptSequence++
-	if s.legacy() {
+	// IA-32e uses 16-byte interrupt gates and 64-bit TSS stacks even
+	// when the interrupted application executes compatibility-mode code.
+	if s.MultiMode && s.EFER&(1<<10) == 0 {
 		return s.legacyInterrupt(vector, code, hasCode)
 	}
 	old := s.supervisor
@@ -608,6 +639,25 @@ func (s *System) cpuid(leaf, sub uint32) (a, b, c, d uint32) {
 	}
 	return
 }
+
+// SetTSCClock selects a machine-supplied oscillator. Elapsed ticks advance
+// the architectural counter across idle periods and instruction-rate changes.
+func (s *System) SetTSCClock(now func() uint64) {
+	s.sampleTSC()
+	s.tscClock = now
+	s.ExternalClock = now != nil
+	if now != nil {
+		s.lastClockTicks = now()
+	}
+}
+func (s *System) sampleTSC() uint64 {
+	if s.tscClock != nil {
+		ticks := s.tscClock()
+		s.TSC += ticks - s.lastClockTicks
+		s.lastClockTicks = ticks
+	}
+	return s.TSC
+}
 func (s *System) readMSR(n uint32) (uint64, error) {
 	switch n {
 	case 0xc0000080:
@@ -627,13 +677,16 @@ func (s *System) readMSR(n uint32) (uint64, error) {
 	case 0xc0000102:
 		return s.KernelGSBase, nil
 	case 0x10:
-		return s.TSC, nil
+		return s.sampleTSC(), nil
 	case 0x3b:
 		if !s.InvariantTSC {
 			return 0, gp()
 		}
 		return s.TSCAdjust, nil
 	case 0x1b:
+		if base, ok := s.MSR[n]; ok {
+			return base, nil
+		}
 		return 0xfee00000 | 256, nil
 	case 0xfe, 0x17:
 		return 0, nil
@@ -669,6 +722,7 @@ func (s *System) writeMSR(n uint32, v uint64) error {
 	case 0xc0000102:
 		s.KernelGSBase = v
 	case 0x10:
+		s.sampleTSC()
 		s.TSCWrites++
 		if s.InvariantTSC {
 			s.TSCAdjust += v - s.TSC
@@ -678,6 +732,7 @@ func (s *System) writeMSR(n uint32, v uint64) error {
 		if !s.InvariantTSC {
 			return gp()
 		}
+		s.sampleTSC()
 		s.TSCWrites++
 		s.TSC += v - s.TSCAdjust
 		s.TSCAdjust = v

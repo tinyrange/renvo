@@ -2,6 +2,8 @@
 
 package x86
 
+import "fmt"
+
 func (s *System) returnCode(sel uint16, target uint64) error {
 	rpl := uint8(sel & 3)
 	bad := func() error { return &Exception{Vector: 13, Code: uint32(sel &^ 3), HasCode: true} }
@@ -51,6 +53,93 @@ func (s *System) privilegeStack(level uint8) (uint64, uint16, error) {
 	return sp, uint16(ss), err
 }
 
+// jumpTask32 handles a direct protected-mode JMP to an available 386 TSS.
+// Both contexts' TSS images are accessed in the outgoing address space.
+func (s *System) jumpTask32(d Segment, next uint64) (uint64, error) {
+	sel := d.Selector
+	code := uint32(sel &^ 3)
+	if sel&4 != 0 || max(s.CPL, uint8(sel&3)) > uint8(d.Flags>>5&3) {
+		return 0, &Exception{Vector: 13, Code: code, HasCode: true}
+	}
+	if d.Flags&128 == 0 {
+		return 0, &Exception{Vector: 11, Code: code, HasCode: true}
+	}
+	for _, t := range []Segment{s.TR, d} {
+		if t.Limit < 0x67 {
+			return 0, &Exception{Vector: 10, Code: uint32(t.Selector &^ 3), HasCode: true}
+		}
+	}
+	if s.TR.Flags&15 != 11 {
+		return 0, fmt.Errorf("386 task jump from unsupported TSS type %d", s.TR.Flags&15)
+	}
+	oldSupervisor := s.supervisor
+	s.supervisor = true
+	defer func() { s.supervisor = oldSupervisor }()
+	c := s.CPU
+	base := s.TR.Base
+	if err := s.Write(base+32, 4, next); err != nil {
+		return 0, err
+	}
+	if err := s.Write(base+36, 4, c.Flags); err != nil {
+		return 0, err
+	}
+	for i, v := range c.R[:8] {
+		if err := s.Write(base+40+uint64(i*4), 4, v); err != nil {
+			return 0, err
+		}
+	}
+	for i, seg := range s.Segments {
+		if err := s.Write(base+72+uint64(i*4), 2, uint64(seg.Selector)); err != nil {
+			return 0, err
+		}
+	}
+	// Two selectors may refer to the same physical TSS. The incoming task
+	// observes the state saved by the outgoing task in that case.
+	// DWORD slots from CR3 through LDT. Segment selectors occupy the low word.
+	var state [18]uint64
+	for i := range state {
+		v, err := s.Read(d.Base+28+uint64(4*i), 4, false)
+		if err != nil {
+			return 0, err
+		}
+		state[i] = v
+	}
+	if err := s.setDescriptorAccess(s.TR.Selector, uint8(s.TR.Flags)&^2); err != nil {
+		return 0, err
+	}
+	if err := s.setDescriptorAccess(sel, uint8(d.Flags)|2); err != nil {
+		return 0, err
+	}
+	d.Flags |= 2
+	s.TR = d
+	s.CR[0] |= 8
+	if s.CR[0]&(1<<31) != 0 {
+		s.CR[3] = state[0]
+		s.switchAddressSpace()
+	}
+	c.PC, c.Flags = state[1], state[2]|2
+	copy(c.R[:8], state[3:11])
+	ldt := uint16(state[17])
+	s.LDTR = Segment{}
+	if ldt&^3 != 0 {
+		desc, err := s.descriptor(ldt)
+		if err != nil {
+			return 0, err
+		}
+		if ldt&4 != 0 || desc.Flags&0x9f != 0x82 {
+			return 0, &Exception{Vector: 10, Code: uint32(ldt &^ 3), HasCode: true}
+		}
+		s.LDTR = desc
+	}
+	s.CPL = uint8(state[12] & 3)
+	for _, i := range []uint8{1, 2, 0, 3, 4, 5} {
+		if err := s.segment(i, uint16(state[11+i])); err != nil {
+			return 0, err
+		}
+	}
+	return c.PC, nil
+}
+
 func (s *System) farTransfer(sel uint16, target, next uint64, w uint8, call bool) (uint64, error) {
 	c := s.CPU
 	oldCS, oldSS, oldSP, oldCPL := s.Segments[1].Selector, s.Segments[2].Selector, c.R[RSP], s.CPL
@@ -74,6 +163,9 @@ func (s *System) farTransfer(sel uint16, target, next uint64, w uint8, call bool
 	}
 	if d.Flags&16 == 0 {
 		kind := d.Flags & 15
+		if !call && kind == 9 && s.EFER&(1<<10) == 0 {
+			return s.jumpTask32(d, next)
+		}
 		if kind != 4 && kind != 12 {
 			return 0, gp()
 		}

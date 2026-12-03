@@ -21,7 +21,7 @@ func (s *System) NativeMapping(address uint64, execute bool) (uint64, bool, erro
 		return p, true, nil
 	}
 	entry := s.tlb[address>>12]
-	if s.MultiMode && s.EFER&(1<<10) == 0 {
+	if s.MultiMode && s.EFER&(1<<10) == 0 && s.CR[4]&(1<<5) == 0 {
 		entry = s.lastLegacy
 	}
 	user := s.CPL == 3
